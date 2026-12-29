@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, useEffect } from "react";
+import { API_URL } from "@/lib/utils";
 import {
   LayoutDashboard,
   Search,
@@ -64,10 +65,16 @@ const NAV_GROUPS = [
   },
 ];
 
-const EXCHANGES = [
-  { name: "Bybit", color: "#f7931a", status: "live" },
-  { name: "OKX", color: "#00b4ff", status: "live" },
-  { name: "Binance", color: "#f0b90b", status: "data" },
+interface ExchangeHealth {
+  name: string;
+  online: boolean | null;
+  latency_ms: number | null;
+}
+
+const DEFAULT_EXCHANGES: ExchangeHealth[] = [
+  { name: "OKX", online: null, latency_ms: null },
+  { name: "Binance", online: null, latency_ms: null },
+  { name: "Deribit", online: null, latency_ms: null },
 ];
 
 interface SidebarProps {
@@ -80,6 +87,28 @@ export default function Sidebar({ onWidthChange, mobileOpen, onCloseMobile }: Si
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
   const [time, setTime] = useState("");
+  const [exchanges, setExchanges] = useState<ExchangeHealth[]>(DEFAULT_EXCHANGES);
+
+  useEffect(() => {
+    let active = true;
+    const probe = async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/v1/market/exchange-status`);
+        if (!res.ok) throw new Error("unreachable");
+        const json = await res.json();
+        if (active && Array.isArray(json.exchanges)) {
+          setExchanges(json.exchanges);
+        }
+      } catch {
+        if (active) {
+          setExchanges(prev => prev.map(e => ({ ...e, online: false, latency_ms: null })));
+        }
+      }
+    };
+    probe();
+    const id = setInterval(probe, 45_000);
+    return () => { active = false; clearInterval(id); };
+  }, []);
 
   const handleCollapse = (val: boolean) => {
     setCollapsed(val);
@@ -363,46 +392,53 @@ export default function Sidebar({ onWidthChange, mobileOpen, onCloseMobile }: Si
             >
               Exchange Feed
             </div>
-            {EXCHANGES.map((ex) => (
-              <div
-                key={ex.name}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  marginBottom: 5,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <div
-                    className="animate-pulse-dot"
-                    style={{
-                      width: 5,
-                      height: 5,
-                      borderRadius: "50%",
-                      background: ex.color,
-                      boxShadow: `0 0 5px ${ex.color}`,
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span style={{ fontSize: "0.72rem", color: "#8494b0", fontWeight: 500 }}>
-                    {ex.name}
-                  </span>
-                </div>
-                <span
+            {exchanges.map((ex) => {
+              const color = ex.online === true ? "#10b981" : ex.online === false ? "#ef4444" : "#f59e0b";
+              const label = ex.online === true
+                ? (ex.latency_ms != null ? `${ex.latency_ms}ms` : "LIVE")
+                : ex.online === false ? "OFFLINE" : "...";
+              return (
+                <div
+                  key={ex.name}
                   style={{
-                    fontSize: "0.6rem",
-                    fontWeight: 700,
-                    color: ex.color,
-                    background: `${ex.color}15`,
-                    padding: "1px 6px",
-                    borderRadius: 4,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    marginBottom: 5,
                   }}
                 >
-                  LIVE
-                </span>
-              </div>
-            ))}
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <div
+                      className={ex.online === true ? "animate-pulse-dot" : undefined}
+                      style={{
+                        width: 5,
+                        height: 5,
+                        borderRadius: "50%",
+                        background: color,
+                        boxShadow: `0 0 5px ${color}`,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ fontSize: "0.72rem", color: "#8494b0", fontWeight: 500 }}>
+                      {ex.name}
+                    </span>
+                  </div>
+                  <span
+                    style={{
+                      fontSize: "0.58rem",
+                      fontWeight: 700,
+                      color,
+                      background: `${color}15`,
+                      padding: "1px 6px",
+                      borderRadius: 4,
+                      fontFamily: "'JetBrains Mono', monospace",
+                    }}
+                  >
+                    {label}
+                  </span>
+                </div>
+              );
+            })}
 
             {/* Clock */}
             <div

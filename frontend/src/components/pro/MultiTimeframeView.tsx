@@ -132,9 +132,16 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
     TF_CONFIG.map(c => ({ ...c, bias: null, grade: null, score: 0, freshFVGs: 0, nearestEntry: null, nearestSL: null, loading: true }))
   );
   const [currentPrice, setCurrentPrice] = useState<number | undefined>();
+  const currentPriceRef = useRef<number | undefined>(undefined);
   const [alignment, setAlignment] = useState<"bullish" | "bearish" | "mixed" | "neutral">("neutral");
   const [trueMTF, setTrueMTF] = useState<any>(null);
   const [loadingMTF, setLoadingMTF] = useState(false);
+
+  // Reset price ref when symbol changes
+  useEffect(() => {
+    currentPriceRef.current = undefined;
+    setCurrentPrice(undefined);
+  }, [symbol]);
 
   const fetchTF = useCallback(async (cfg: typeof TF_CONFIG[0]) => {
     try {
@@ -143,7 +150,10 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
         body: JSON.stringify({ symbol, timeframe: cfg.tf, limit: 80 }),
       });
       const data = await r.json();
-      if (!currentPrice && data.current_price) setCurrentPrice(data.current_price);
+      if (!currentPriceRef.current && data.current_price) {
+        currentPriceRef.current = data.current_price;
+        setCurrentPrice(data.current_price);
+      }
 
       const freshFVGs = (data.bullish_fvgs || []).filter((f: any) => f.status === "FRESH").length
         + (data.bearish_fvgs || []).filter((f: any) => f.status === "FRESH").length;
@@ -175,7 +185,7 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
         d.tf === cfg.tf ? { ...d, loading: false, error: e.message } : d
       ));
     }
-  }, [symbol, currentPrice]);
+  }, [symbol]);
 
   const fetchAll = useCallback(async () => {
     setTFData(prev => prev.map(d => ({ ...d, loading: true, error: undefined })));

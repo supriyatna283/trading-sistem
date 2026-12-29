@@ -19,6 +19,7 @@ interface KeyLevel {
 interface Props {
   symbol: string;
   onClose: () => void;
+  onKeyLevelsChange?: (levels: KeyLevel[]) => void;
 }
 
 function useDebounce<T>(value: T, delay: number): T {
@@ -30,7 +31,9 @@ function useDebounce<T>(value: T, delay: number): T {
   return debounced;
 }
 
-export default function SymbolNotesPanel({ symbol, onClose }: Props) {
+export default function SymbolNotesPanel({ symbol, onClose, onKeyLevelsChange }: Props) {
+  const onKeyLevelsChangeRef = useRef(onKeyLevelsChange);
+  onKeyLevelsChangeRef.current = onKeyLevelsChange;
   const [content, setContent] = useState("");
   const [bias, setBias] = useState("NEUTRAL");
   const [keyLevels, setKeyLevels] = useState<KeyLevel[]>([]);
@@ -91,6 +94,11 @@ export default function SymbolNotesPanel({ symbol, onClose }: Props) {
 
   // Reset initialLoad ref when symbol changes
   useEffect(() => { initialLoad.current = true; }, [symbol]);
+
+  // Sync key levels to parent chart so user levels plot live on the chart
+  useEffect(() => {
+    onKeyLevelsChangeRef.current?.(keyLevels);
+  }, [keyLevels]);
 
   const addLevel = () => {
     const price = parseFloat(levelPrice);

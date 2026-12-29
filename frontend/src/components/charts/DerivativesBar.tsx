@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import { API_URL } from "@/lib/utils";
 
 interface DerivData {
+  source?: string;
   fundingRate: number | null;
   nextFundingTime: number | null;
   openInterest: number | null;
@@ -63,52 +65,23 @@ export default function DerivativesBar({ symbol }: Props) {
   const countdown = useCountdown(data.nextFundingTime);
 
   const fetchData = useCallback(async () => {
-    // Binance Futures symbol = e.g. BTCUSDT
     const sym = symbol.toUpperCase();
     try {
-      const [premRes, oiHistRes, lsRes] = await Promise.allSettled([
-        fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${sym}`).then(r => r.json()),
-        fetch(`https://fapi.binance.com/fapi/v1/openInterestHist?symbol=${sym}&period=5m&limit=2`).then(r => r.json()),
-        fetch(`https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${sym}&period=5m&limit=2`).then(r => r.json()),
-      ]);
-
-      // Check if futures pair exists
-      const prem = premRes.status === "fulfilled" && !premRes.value?.code ? premRes.value : null;
-      if (!prem) {
-        setData(d => ({ ...d, hasFutures: false }));
-        setLoading(false);
-        return;
-      }
-
-      const ls = lsRes.status === "fulfilled" && Array.isArray(lsRes.value) && lsRes.value.length > 0 ? lsRes.value[0] : null;
-
-      // OI history (openInterestHist) returns an array in ascending time order.
-      // `sumOpenInterestValue` is already the USD notional of open interest.
-      let openInterest: number | null = null;
-      let oiChange: number | null = null;
-      if (oiHistRes.status === "fulfilled" && Array.isArray(oiHistRes.value) && oiHistRes.value.length > 0) {
-        const hist = oiHistRes.value
-          .filter((h: any) => h && !h.code)
-          .sort((a: any, b: any) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
-        const latest = hist[hist.length - 1];
-        openInterest = latest ? parseFloat(latest.sumOpenInterestValue || "0") : null;
-        if (hist.length >= 2) {
-          const curr = parseFloat(hist[hist.length - 1].sumOpenInterestValue || "0");
-          const prev = parseFloat(hist[hist.length - 2].sumOpenInterestValue || "0");
-          oiChange = prev > 0 ? ((curr - prev) / prev) * 100 : null;
-        }
-      }
-
+      // Backend proxy (OKX Swap -> Binance Futures fallback) — works even if Binance is ISP-blocked
+      const res = await fetch(`${API_URL}/api/v1/market/derivatives/${encodeURIComponent(sym)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
       setData({
-        hasFutures: true,
-        fundingRate: prem ? parseFloat(prem.lastFundingRate) * 100 : null,
-        nextFundingTime: prem ? parseInt(prem.nextFundingTime) : null,
-        markPrice: prem ? parseFloat(prem.markPrice) : null,
-        indexPrice: prem ? parseFloat(prem.indexPrice) : null,
-        openInterest,
-        openInterestChange: oiChange,
-        longRatio: ls ? parseFloat(ls.longAccount) * 100 : null,
-        shortRatio: ls ? parseFloat(ls.shortAccount) * 100 : null,
+        source: json.source,
+        hasFutures: Boolean(json.hasFutures),
+        fundingRate: json.fundingRate ?? null,
+        nextFundingTime: json.nextFundingTime ?? null,
+        markPrice: json.markPrice ?? null,
+        indexPrice: json.indexPrice ?? null,
+        openInterest: json.openInterest ?? null,
+        openInterestChange: json.openInterestChange ?? null,
+        longRatio: json.longRatio ?? null,
+        shortRatio: json.shortRatio ?? null,
       });
     } catch {
       setData(d => ({ ...d, hasFutures: false }));
@@ -203,6 +176,12 @@ export default function DerivativesBar({ symbol }: Props) {
             {basis >= 0 ? "+" : ""}{basis.toFixed(4)}%
           </span>
         </Chip>
+      )}
+
+      {data.source && data.source !== "none" && (
+        <span style={{ marginLeft: "auto", fontSize: "0.58rem", fontWeight: 800, color: "#34d399", background: "rgba(16,185,129,0.1)", border: "1px solid rgba(16,185,129,0.25)", padding: "1px 6px", borderRadius: 4, fontFamily: "'JetBrains Mono', monospace" }}>
+          {data.source.toUpperCase()} PERP
+        </span>
       )}
     </div>
   );

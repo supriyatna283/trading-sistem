@@ -12,6 +12,15 @@ from pydantic import BaseModel
 from app.engines.alert_engine import ICTAlertEngine, AlertConfig, AlertType
 from app.security import require_api_key, rate_limit
 from app.services.whatsapp_service import WhatsAppService, WAMessage
+from app.services.alert_store import (
+    init_alert_store,
+    save_alert_config,
+    get_alert_config,
+    list_alert_configs,
+    create_price_alert,
+    list_price_alerts,
+    delete_price_alert,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/alerts", tags=["WhatsApp Alerts"])
@@ -20,8 +29,9 @@ router = APIRouter(prefix="/api/v1/alerts", tags=["WhatsApp Alerts"])
 _alert_engine = ICTAlertEngine()
 _wa_service   = WhatsAppService()
 
-# In-memory config store (replace with DB in production)
-_configs: dict[str, AlertConfig] = {}
+# Initialize SQLite persistent store (survives backend restarts)
+init_alert_store()
+_configs: dict[str, AlertConfig] = list_alert_configs()
 
 
 # ─── Request / Response models ─────────────────────────────────────────────────
@@ -58,21 +68,53 @@ class ManualAlertRequest(BaseModel):
     extra:      dict      = {}
 
 
+class PriceAlertRequest(BaseModel):
+    phone: str
+    symbol: str
+    condition: str = "ABOVE"  # ABOVE | BELOW
+    target_price: float
+    note: str = ""
+
+
 # ─── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.get("/config/{phone}")
 async def get_config(phone: str):
-    cfg = _configs.get(phone)
+    cfg = get_alert_config(phone) or _configs.get(phone)
     if not cfg:
         return {"found": False, "message": "No config found for this number."}
+    _configs[phone] = cfg
     return {"found": True, "config": cfg.__dict__}
 
 
 @router.post("/config", dependencies=[Depends(require_api_key), Depends(rate_limit("alerts_config", max_calls=15, window_sec=60))])
 async def save_config(req: AlertConfigRequest):
     cfg = AlertConfig(**req.dict())
+    save_alert_config(cfg)
     _configs[req.phone] = cfg
-    return {"ok": True, "message": "Alert config saved.", "config": cfg.__dict__}
+    return {"ok": True, "message": "Alert config saved persistently.", "config": cfg.__dict__}
+
+
+@router.get("/price-alerts")
+async def get_price_alerts(phone: Optional[str] = Query(None), active_only: bool = Query(False)):
+    """List persisted price level alerts."""
+    return {"alerts": list_price_alerts(phone=phone, active_only=active_only)}
+
+
+@router.post("/price-alerts", dependencies=[Depends(require_api_key), Depends(rate_limit("price_alert_create", max_calls=20, window_sec=60))])
+async def add_price_alert(req: PriceAlertRequest):
+    """Create a persistent price crossing alert (ABOVE or BELOW target_price)."""
+    if req.target_price <= 0:
+        return {"ok": False, "detail": "target_price must be > 0"}
+    alert = create_price_alert(req.phone, req.symbol, req.condition, req.target_price, req.note)
+    return {"ok": True, "alert": alert}
+
+
+@router.delete("/price-alerts/{alert_id}", dependencies=[Depends(require_api_key)])
+async def remove_price_alert(alert_id: int):
+    """Delete a persisted price level alert."""
+    deleted = delete_price_alert(alert_id)
+    return {"ok": deleted, "id": alert_id}
 
 
 @router.post("/test", dependencies=[Depends(require_api_key), Depends(rate_limit("alerts_test", max_calls=5, window_sec=60))])
@@ -246,14 +288,16 @@ async def trigger_scan_now():
 import os
 from app.services.signal_state_manager import signal_state_manager
 
-# Pre-seed owner config if available
+# Pre-seed owner config into persistent store if not already present
 _owner_phone = os.getenv("WA_OWNER_PHONE")
-if _owner_phone:
-    _configs[_owner_phone] = AlertConfig(
+if _owner_phone and _owner_phone not in _configs:
+    _seed = AlertConfig(
         phone=_owner_phone, enabled=True, only_killzone=True,
         min_score=70, min_grade="A", cooldown_hours=4, max_per_hour=5,
         symbols=["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
     )
+    save_alert_config(_seed)
+    _configs[_owner_phone] = _seed
 
 async def broadcast_setup_alert(setup_schema, timeframe: str):
     """Called internally by auto_scheduler. Includes fingerprint-based dedup."""

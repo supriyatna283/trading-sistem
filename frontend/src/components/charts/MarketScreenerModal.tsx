@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useCallback } from "react";
+import { API_URL } from "@/lib/utils";
 
 interface ScreenerItem {
   symbol: string;
@@ -19,58 +20,37 @@ export default function MarketScreenerModal({ onSelect, onClose }: Props) {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const [source, setSource] = useState("");
+
+  const fetchTopPairs = useCallback(async () => {
+    try {
+      setError(false);
+      // Backend proxy (OKX -> Binance fallback) so Screener works reliably even if Binance is blocked
+      const res = await fetch(`${API_URL}/api/v1/market/tickers?limit=50`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const tickers = Array.isArray(json.tickers) ? json.tickers : [];
+      if (tickers.length === 0) throw new Error("No tickers");
+      setData(tickers.map((t: any) => ({
+        symbol: t.symbol,
+        lastPrice: Number(t.lastPrice),
+        priceChangePercent: Number(t.priceChangePercent),
+        quoteVolume: Number(t.quoteVolume),
+      })));
+      setSource(String(json.source || "").toUpperCase());
+      setLoading(false);
+    } catch (err) {
+      console.error("Screener fetch error:", err);
+      setError(true);
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    let active = true;
-
-    const fetchTopPairs = async () => {
-      try {
-        setError(false);
-        const res = await fetch("https://api.binance.com/api/v3/ticker/24hr");
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        
-        if (!active) return;
-
-        // Filter only USDT pairs, ignore stablecoins and leveraged tokens
-        const usdtPairs = json.filter((t: any) => 
-          t.symbol.endsWith("USDT") && 
-          !t.symbol.includes("UPUSDT") && 
-          !t.symbol.includes("DOWNUSDT") &&
-          !t.symbol.includes("BULLUSDT") &&
-          !t.symbol.includes("BEARUSDT") &&
-          t.symbol !== "USDCUSDT" &&
-          t.symbol !== "TUSDUSDT" &&
-          t.symbol !== "FDUSDUSDT"
-        );
-
-        // Sort by quoteVolume (USDT volume)
-        const sorted = usdtPairs.sort((a: any, b: any) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume));
-        
-        // Take top 50 to allow searching within liquid pairs
-        const top50 = sorted.slice(0, 50).map((t: any) => ({
-          symbol: t.symbol,
-          lastPrice: parseFloat(t.lastPrice),
-          priceChangePercent: parseFloat(t.priceChangePercent),
-          quoteVolume: parseFloat(t.quoteVolume),
-        }));
-
-        setData(top50);
-        setLoading(false);
-      } catch (err) {
-        console.error("Screener fetch error:", err);
-        if (active) { setError(true); setLoading(false); }
-      }
-    };
-
     fetchTopPairs();
-    const interval = setInterval(fetchTopPairs, 10000); // refresh every 10s
-
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
-  }, []);
+    const interval = setInterval(fetchTopPairs, 15000);
+    return () => clearInterval(interval);
+  }, [fetchTopPairs]);
 
   // Keyboard support for closing modal
   useEffect(() => {
@@ -130,7 +110,7 @@ export default function MarketScreenerModal({ onSelect, onClose }: Props) {
             <h2 style={{ margin: 0, fontSize: "1.1rem", color: "#fff", display: "flex", alignItems: "center", gap: 8 }}>
               📊 Market Screener 
               <span style={{ fontSize: "0.65rem", background: "rgba(59,130,246,0.15)", color: "#93c5fd", padding: "2px 8px", borderRadius: 12, fontWeight: 700 }}>
-                Top Liquid Pairs
+                Top Liquid Pairs {source ? `· ${source}` : ""}
               </span>
             </h2>
             <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>Choose a pair to start analyzing</span>
@@ -203,7 +183,7 @@ export default function MarketScreenerModal({ onSelect, onClose }: Props) {
                       Periksa koneksi atau coba lagi
                     </div>
                     <button
-                      onClick={() => { setLoading(true); setError(false); }}
+                      onClick={() => { setLoading(true); setError(false); fetchTopPairs(); }}
                       style={{
                         background: "var(--accent-blue)", color: "#fff", border: "none",
                         padding: "8px 20px", borderRadius: 8, fontSize: "0.8rem",

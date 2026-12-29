@@ -38,6 +38,7 @@ from app.engines.macro_news import MacroNewsEngine
 from app.engines.smt_divergence import SMTDivergenceEngine
 from app.engines.volume_profile import VolumeProfileEngine
 from app.engines.sentiment import SentimentEngine
+from app.utils.killzones import get_killzone_status as _get_killzone_status
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -79,12 +80,199 @@ _sentiment_engine = SentimentEngine()
 
 _PERP_SNAPSHOT_CACHE: dict = {}
 _PERP_SNAPSHOT_TTL = 45.0  # seconds
+_OPTIONS_SNAPSHOT_CACHE: dict = {}
+_OPTIONS_SNAPSHOT_TTL = 120.0  # seconds
+
+
+async def _fetch_live_options_snapshot(symbol: str, spot_price: float) -> dict:
+    """
+    Fetch REAL listed options data from Deribit public API (BTC/ETH/SOL) with OKX Options fallback.
+    Computes genuine Put/Call OI ratio, Mark IV, 25d-approx IV skew, and OI-weighted Max Pain.
+    Returns {"available": False} if the asset has no listed options market (never fabricates).
+    """
+    sym = symbol.upper()
+    base = sym[:-4] if sym.endswith("USDT") else sym
+    now = time.time()
+    cached = _OPTIONS_SNAPSHOT_CACHE.get(base)
+    if cached and (now - cached["ts"]) < _OPTIONS_SNAPSHOT_TTL:
+        return cached["data"]
+
+    if base not in ("BTC", "ETH", "SOL"):
+        res = {"available": False, "source": None}
+        _OPTIONS_SNAPSHOT_CACHE[base] = {"data": res, "ts": now}
+        return res
+
+    # 1. Try Deribit Public Book Summary by Currency (real OI, mark_iv, strikes)
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(
+                "https://www.deribit.com/api/v2/public/get_book_summary_by_currency",
+                params={"currency": base, "kind": "option"},
+            )
+            if r.status_code == 200:
+                rows = r.json().get("result") or []
+                if rows:
+                    call_oi = 0.0
+                    put_oi = 0.0
+                    strike_calls: dict[float, float] = {}
+                    strike_puts: dict[float, float] = {}
+                    atm_ivs: list[float] = []
+                    otm_put_ivs: list[float] = []
+                    otm_call_ivs: list[float] = []
+                    for row in rows:
+                        inst = str(row.get("instrument_name", ""))
+                        parts = inst.split("-")
+                        if len(parts) < 4:
+                            continue
+                        try:
+                            strike = float(parts[2])
+                        except ValueError:
+                            continue
+                        opt_type = parts[3].upper()
+                        oi = float(row.get("open_interest") or 0.0)
+                        mark_iv = float(row.get("mark_iv") or 0.0)
+                        if oi > 0:
+                            if opt_type == "C":
+                                call_oi += oi
+                                strike_calls[strike] = strike_calls.get(strike, 0.0) + oi
+                            elif opt_type == "P":
+                                put_oi += oi
+                                strike_puts[strike] = strike_puts.get(strike, 0.0) + oi
+                        if mark_iv > 0 and spot_price > 0:
+                            rel = (strike - spot_price) / spot_price
+                            if abs(rel) <= 0.04:
+                                atm_ivs.append(mark_iv)
+                            elif opt_type == "P" and -0.15 <= rel <= -0.05:
+                                otm_put_ivs.append(mark_iv)
+                            elif opt_type == "C" and 0.05 <= rel <= 0.15:
+                                otm_call_ivs.append(mark_iv)
+
+                    all_strikes = sorted(set(strike_calls.keys()) | set(strike_puts.keys()))
+                    max_pain = None
+                    if all_strikes and (call_oi + put_oi) > 0:
+                        best_loss = float("inf")
+                        for k in all_strikes:
+                            loss = sum(max(0.0, k - s) * oi for s, oi in strike_calls.items()) + sum(
+                                max(0.0, s - k) * oi for s, oi in strike_puts.items()
+                            )
+                            if loss < best_loss:
+                                best_loss = loss
+                                max_pain = k
+
+                    pcr = (put_oi / call_oi) if call_oi > 0 else None
+                    iv_30d_pct = (sum(atm_ivs) / len(atm_ivs)) if atm_ivs else None
+                    skew_pct = (
+                        (sum(otm_put_ivs) / len(otm_put_ivs)) - (sum(otm_call_ivs) / len(otm_call_ivs))
+                        if (otm_put_ivs and otm_call_ivs)
+                        else None
+                    )
+                    if pcr is not None or iv_30d_pct is not None or max_pain is not None:
+                        res = {
+                            "available": True,
+                            "source": "deribit",
+                            "put_call_ratio": round(pcr, 3) if pcr is not None else None,
+                            "max_pain": round(max_pain, 4) if max_pain is not None else None,
+                            "iv_30d_pct": round(iv_30d_pct, 2) if iv_30d_pct is not None else None,
+                            "skew_pct": round(skew_pct, 2) if skew_pct is not None else None,
+                            "total_call_oi": round(call_oi, 2),
+                            "total_put_oi": round(put_oi, 2),
+                        }
+                        _OPTIONS_SNAPSHOT_CACHE[base] = {"data": res, "ts": now}
+                        return res
+    except Exception as e:
+        logger.debug(f"Deribit options fetch failed for {base}: {e}")
+
+    # 2. Fallback to OKX Public Options Summary (BTC-USD / ETH-USD)
+    if base in ("BTC", "ETH"):
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r_opt, r_oi = await asyncio.gather(
+                    client.get("https://www.okx.com/api/v5/public/opt-summary", params={"uly": f"{base}-USD"}),
+                    client.get("https://www.okx.com/api/v5/public/open-interest", params={"instType": "OPTION", "uly": f"{base}-USD"}),
+                    return_exceptions=True,
+                )
+                oi_map: dict[str, float] = {}
+                if hasattr(r_oi, "status_code") and r_oi.status_code == 200:
+                    for item in r_oi.json().get("data", []):
+                        oi_map[item.get("instId", "")] = float(item.get("oiCcy") or item.get("oi") or 0.0)
+                if hasattr(r_opt, "status_code") and r_opt.status_code == 200:
+                    rows = r_opt.json().get("data", [])
+                    call_oi, put_oi = 0.0, 0.0
+                    strike_calls, strike_puts = {}, {}
+                    atm_ivs, otm_put_ivs, otm_call_ivs = [], [], []
+                    for row in rows:
+                        inst = str(row.get("instId", ""))
+                        parts = inst.split("-")
+                        if len(parts) < 5:
+                            continue
+                        try:
+                            strike = float(parts[3])
+                        except ValueError:
+                            continue
+                        opt_type = parts[4].upper()
+                        oi = oi_map.get(inst, 0.0)
+                        iv = float(row.get("markVol") or 0.0) * 100.0
+                        if oi > 0:
+                            if opt_type == "C":
+                                call_oi += oi
+                                strike_calls[strike] = strike_calls.get(strike, 0.0) + oi
+                            elif opt_type == "P":
+                                put_oi += oi
+                                strike_puts[strike] = strike_puts.get(strike, 0.0) + oi
+                        if iv > 0 and spot_price > 0:
+                            rel = (strike - spot_price) / spot_price
+                            if abs(rel) <= 0.04:
+                                atm_ivs.append(iv)
+                            elif opt_type == "P" and -0.15 <= rel <= -0.05:
+                                otm_put_ivs.append(iv)
+                            elif opt_type == "C" and 0.05 <= rel <= 0.15:
+                                otm_call_ivs.append(iv)
+
+                    all_strikes = sorted(set(strike_calls.keys()) | set(strike_puts.keys()))
+                    max_pain = None
+                    if all_strikes and (call_oi + put_oi) > 0:
+                        best_loss = float("inf")
+                        for k in all_strikes:
+                            loss = sum(max(0.0, k - s) * oi for s, oi in strike_calls.items()) + sum(
+                                max(0.0, s - k) * oi for s, oi in strike_puts.items()
+                            )
+                            if loss < best_loss:
+                                best_loss = loss
+                                max_pain = k
+
+                    pcr = (put_oi / call_oi) if call_oi > 0 else None
+                    iv_30d_pct = (sum(atm_ivs) / len(atm_ivs)) if atm_ivs else None
+                    skew_pct = (
+                        (sum(otm_put_ivs) / len(otm_put_ivs)) - (sum(otm_call_ivs) / len(otm_call_ivs))
+                        if (otm_put_ivs and otm_call_ivs)
+                        else None
+                    )
+                    if pcr is not None or iv_30d_pct is not None or max_pain is not None:
+                        res = {
+                            "available": True,
+                            "source": "okx",
+                            "put_call_ratio": round(pcr, 3) if pcr is not None else None,
+                            "max_pain": round(max_pain, 4) if max_pain is not None else None,
+                            "iv_30d_pct": round(iv_30d_pct, 2) if iv_30d_pct is not None else None,
+                            "skew_pct": round(skew_pct, 2) if skew_pct is not None else None,
+                            "total_call_oi": round(call_oi, 2),
+                            "total_put_oi": round(put_oi, 2),
+                        }
+                        _OPTIONS_SNAPSHOT_CACHE[base] = {"data": res, "ts": now}
+                        return res
+        except Exception as e:
+            logger.debug(f"OKX options fetch failed for {base}: {e}")
+
+    res = {"available": False, "source": None}
+    _OPTIONS_SNAPSHOT_CACHE[base] = {"data": res, "ts": now}
+    return res
 
 
 async def _fetch_live_perp_snapshot(symbol: str, spot_price: float, df_daily) -> dict:
     """
     Fetch live perpetual futures metrics (Funding Rate, Mark Price, Open Interest,
-    Long/Short Account Ratio) from Binance Futures with OKX V5 Swap fallback.
+    REAL OI Change/Trend from OI history, Long/Short Account Ratio)
+    from Binance Futures with OKX V5 Swap fallback.
     """
     sym = symbol.upper()
     if not sym.endswith("USDT"):
@@ -101,41 +289,57 @@ async def _fetch_live_perp_snapshot(symbol: str, spot_price: float, df_daily) ->
     mark_price: Optional[float] = None
     oi_coins: Optional[float] = None
     oi_usd: Optional[float] = None
-    oi_trend: str = "STABLE"
+    oi_change_pct: Optional[float] = None
+    oi_trend: str = "UNAVAILABLE"
     ls_ratio: Optional[float] = None
     source: Optional[str] = None
 
-    # 1. Try Binance Futures via SentimentEngine
+    # 1. Try Binance Futures (including real openInterestHist for OI trend)
     try:
-        f_list, oi_list, ls_data = await __import__("asyncio").gather(
-            _sentiment_engine.get_funding_rates([sym]),
-            _sentiment_engine.get_open_interest([sym]),
-            _sentiment_engine.get_long_short_ratio(sym, period="1h"),
-            return_exceptions=True,
-        )
-        if isinstance(f_list, list) and f_list:
-            # Binance lastFundingRate is decimal (e.g. 0.0001 = 0.01%)
-            funding_8h_pct = float(f_list[0].get("funding_rate", 0.0)) * 100.0
-            mp = float(f_list[0].get("mark_price", 0.0))
-            if mp > 0:
-                mark_price = mp
-            source = "binance"
-        if isinstance(oi_list, list) and oi_list:
-            oi_coins = float(oi_list[0].get("open_interest_coin", 0.0))
-            if oi_coins > 0:
-                oi_usd = oi_coins * (mark_price or spot_price)
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            f_list, oi_list, ls_data, r_oih = await asyncio.gather(
+                _sentiment_engine.get_funding_rates([sym]),
+                _sentiment_engine.get_open_interest([sym]),
+                _sentiment_engine.get_long_short_ratio(sym, period="1h"),
+                client.get(
+                    "https://fapi.binance.com/futures/data/openInterestHist",
+                    params={"symbol": sym, "period": "1h", "limit": 6},
+                ),
+                return_exceptions=True,
+            )
+            if isinstance(f_list, list) and f_list:
+                funding_8h_pct = float(f_list[0].get("funding_rate", 0.0)) * 100.0
+                mp = float(f_list[0].get("mark_price", 0.0))
+                if mp > 0:
+                    mark_price = mp
+                source = "binance"
+            if isinstance(oi_list, list) and oi_list:
+                oi_coins = float(oi_list[0].get("open_interest_coin", 0.0))
+                if oi_coins > 0:
+                    oi_usd = oi_coins * (mark_price or spot_price)
+                    source = source or "binance"
+            if isinstance(ls_data, dict) and ls_data.get("ratio") is not None:
+                ls_ratio = float(ls_data["ratio"])
                 source = source or "binance"
-        if isinstance(ls_data, dict) and ls_data.get("ratio") is not None:
-            ls_ratio = float(ls_data["ratio"])
-            source = source or "binance"
+            if hasattr(r_oih, "status_code") and r_oih.status_code == 200:
+                hist = r_oih.json()
+                if isinstance(hist, list) and len(hist) >= 2:
+                    hist_sorted = sorted(hist, key=lambda x: x.get("timestamp", 0))
+                    first_oi = float(hist_sorted[0].get("sumOpenInterestValue") or 0.0)
+                    last_oi = float(hist_sorted[-1].get("sumOpenInterestValue") or 0.0)
+                    if last_oi > 0 and oi_usd is None:
+                        oi_usd = last_oi
+                        source = source or "binance"
+                    if first_oi > 0 and last_oi > 0:
+                        oi_change_pct = ((last_oi - first_oi) / first_oi) * 100.0
     except Exception as e:
         logger.debug(f"Binance perp snapshot fallback for {sym}: {e}")
 
-    # 2. Fallback to OKX Public V5 Swap API in PARALLEL for any missing metrics
-    if funding_8h_pct is None or oi_usd is None or ls_ratio is None:
+    # 2. Fallback to OKX Public V5 Swap API in PARALLEL for any missing metrics (including real OI history)
+    if funding_8h_pct is None or oi_usd is None or ls_ratio is None or oi_change_pct is None:
         try:
             async with httpx.AsyncClient(timeout=4.0) as client:
-                r_f, r_mp, r_oi, r_ls = await asyncio.gather(
+                r_f, r_mp, r_oi, r_ls, r_oih = await asyncio.gather(
                     client.get("https://www.okx.com/api/v5/public/funding-rate", params={"instId": okx_inst})
                     if funding_8h_pct is None else asyncio.sleep(0),
                     client.get("https://www.okx.com/api/v5/public/mark-price", params={"instType": "SWAP", "instId": okx_inst})
@@ -144,6 +348,8 @@ async def _fetch_live_perp_snapshot(symbol: str, spot_price: float, df_daily) ->
                     if oi_usd is None else asyncio.sleep(0),
                     client.get("https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio", params={"ccy": base, "period": "1H"})
                     if ls_ratio is None else asyncio.sleep(0),
+                    client.get("https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume", params={"ccy": base, "period": "1H"})
+                    if oi_change_pct is None else asyncio.sleep(0),
                     return_exceptions=True,
                 )
                 if hasattr(r_f, "status_code") and r_f.status_code == 200:
@@ -171,28 +377,38 @@ async def _fetch_live_perp_snapshot(symbol: str, spot_price: float, df_daily) ->
                     if d_ls and len(d_ls[0]) >= 2:
                         ls_ratio = float(d_ls[0][1])
                         source = source or "okx"
+
+                if hasattr(r_oih, "status_code") and r_oih.status_code == 200:
+                    d_oih = r_oih.json().get("data", [])
+                    # OKX returns newest first: [ts, oi, vol]
+                    if isinstance(d_oih, list) and len(d_oih) >= 2:
+                        latest_oi = float(d_oih[0][1] or 0.0)
+                        prev_idx = min(5, len(d_oih) - 1)
+                        prev_oi = float(d_oih[prev_idx][1] or 0.0)
+                        if prev_oi > 0 and latest_oi > 0:
+                            oi_change_pct = ((latest_oi - prev_oi) / prev_oi) * 100.0
+                            source = source or "okx"
         except Exception as e:
             logger.debug(f"OKX perp snapshot fallback failed for {sym}: {e}")
 
-    # Infer OI / participation trend from recent volume & close expansion when live OI is present
-    if df_daily is not None and len(df_daily) >= 7 and "volume" in df_daily.columns:
-        vols = df_daily["volume"].astype(float).values
-        recent_v = float(vols[-1])
-        avg_v = float(vols[-7:-1].mean()) if len(vols) >= 7 else float(vols.mean())
-        if avg_v > 0:
-            if recent_v >= avg_v * 1.15:
-                oi_trend = "RISING"
-            elif recent_v <= avg_v * 0.85:
-                oi_trend = "FALLING"
-            else:
-                oi_trend = "STABLE"
+    # Real OI trend solely from live OI history (never fabricated from spot candle volume)
+    if oi_change_pct is not None:
+        if oi_change_pct >= 1.0:
+            oi_trend = "RISING"
+        elif oi_change_pct <= -1.0:
+            oi_trend = "FALLING"
+        else:
+            oi_trend = "STABLE"
+    else:
+        oi_trend = "UNAVAILABLE"
 
     snap = {
         "funding_8h_pct": funding_8h_pct,
         "mark_price": mark_price,
         "oi_coins": oi_coins,
         "oi_usd": oi_usd,
-        "oi_trend": oi_trend if source else "UNAVAILABLE",
+        "oi_change_pct": round(oi_change_pct, 2) if oi_change_pct is not None else None,
+        "oi_trend": oi_trend,
         "ls_ratio": ls_ratio,
         "source": source,
     }
@@ -269,73 +485,10 @@ class FullAnalysisRequest(BaseModel):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Killzone Session Logic
+# Killzone Session Logic (Delegated to app.utils.killzones — NY EST/EDT DST)
 # ─────────────────────────────────────────────────────────────────────────────
-
-KILLZONES = [
-    {"name": "ASIA",         "start": 0,  "end": 7,  "color": "#f59e0b", "desc": "Asia Range — Accumulation"},
-    {"name": "LONDON_OPEN",  "start": 7,  "end": 10, "color": "#10b981", "desc": "London Open KZ — High volatility"},
-    {"name": "LONDON",       "start": 10, "end": 12, "color": "#3b82f6", "desc": "London Session"},
-    {"name": "NY_OPEN",      "start": 12, "end": 15, "color": "#ef4444", "desc": "NY Open KZ — Manipulation + Trend"},
-    {"name": "NY_AM",        "start": 15, "end": 17, "color": "#8b5cf6", "desc": "NY AM Session"},
-    {"name": "NY_LUNCH",     "start": 17, "end": 19, "color": "#64748b", "desc": "NY Lunch — Low liquidity"},
-    {"name": "NY_PM",        "start": 19, "end": 21, "color": "#6366f1", "desc": "NY PM Session"},
-    {"name": "DEAD_ZONE",    "start": 21, "end": 24, "color": "#1e293b", "desc": "Dead Zone — Avoid trading"},
-]
-
-HIGH_VOLUME_KZ = {"LONDON_OPEN", "NY_OPEN"}  # Best killzones for ICT setups
-
-
-def _get_killzone_status() -> dict:
-    """Return current session, time-to-next-killzone, and all session data."""
-    now_utc = datetime.now(timezone.utc)
-    hour    = now_utc.hour
-    minute  = now_utc.minute
-
-    current_kz = None
-    next_kz    = None
-
-    for kz in KILLZONES:
-        if kz["start"] <= hour < kz["end"]:
-            current_kz = kz
-            break
-
-    # Find next killzone
-    for kz in KILLZONES:
-        if kz["start"] > hour:
-            next_kz = kz
-            break
-    if not next_kz:
-        next_kz = KILLZONES[0]  # Wrap around to ASIA
-
-    # Time to next killzone
-    if next_kz["start"] > hour:
-        mins_to_next = (next_kz["start"] - hour) * 60 - minute
-    else:
-        # Wraps to next day
-        mins_to_next = (24 - hour + next_kz["start"]) * 60 - minute
-
-    hours_to_next = mins_to_next // 60
-    rem_mins      = mins_to_next % 60
-
-    is_high_volume = (current_kz or {}).get("name", "") in HIGH_VOLUME_KZ
-
-    return {
-        "current_session":    (current_kz or next_kz)["name"],
-        "current_kz":         current_kz,
-        "next_kz":            next_kz,
-        "time_to_next":       f"{hours_to_next}h {rem_mins}m",
-        "mins_to_next":       mins_to_next,
-        "is_high_volume_kz":  is_high_volume,
-        "is_killzone_active": current_kz is not None and current_kz["name"] in HIGH_VOLUME_KZ,
-        "utc_time":           now_utc.strftime("%H:%M:%S UTC"),
-        "all_sessions":       KILLZONES,
-        "trade_advice": (
-            "🔥 OPTIMAL — In high-volume killzone!" if is_high_volume else
-            "✅ In active session" if current_kz else
-            "⏳ Wait for next killzone"
-        ),
-    }
+# _get_killzone_status is imported from app.utils.killzones so all backend
+# modules share the exact same DST-aware America/New_York killzone windows.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -538,6 +691,8 @@ async def calculate_position_size(req: PositionSizeRequest):
                 "warnings":    result.warnings,
             }
         }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except HTTPException:
         raise
     except Exception as e:
@@ -726,18 +881,21 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         # ── Auto Trade Plan (Strictly Direction-Aligned & Mathematically Validated) ──
         trade_plan = None
         entry_zone = None
+        level_source = "STRUCTURAL"
         atr_val = float(fvg_data.get("atr") or (current_price * 0.008))
 
         if is_bull_bias:
             # 1. Nearest unmitigated Bullish FVG
             nearest_fvg = fvg_data["nearest"].get("bullish_fvg")
-            if nearest_fvg:
+            if nearest_fvg and nearest_fvg.get("entry_zone"):
                 entry_zone = nearest_fvg.get("entry_zone")
+                level_source = "FVG"
             # 2. Fallback ONLY to Bullish Breaker (NEVER Bearish Breaker!)
             if not entry_zone:
                 bull_brk = fvg_data["nearest"].get("bullish_breaker")
-                if bull_brk:
+                if bull_brk and bull_brk.get("entry_zone"):
                     entry_zone = bull_brk.get("entry_zone")
+                    level_source = "BREAKER"
             # 3. Fallback to Best Bullish Order Block below/at current price
             valid_bull_obs = [s for s in aligned_obs if float(s.ob.low) <= current_price * 1.002]
             if not entry_zone and valid_bull_obs:
@@ -757,16 +915,19 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     "risk_pct": round(ob_risk / ob_entry * 100, 3) if ob_entry > 0 else 0.5,
                     "quality": "GOOD" if aligned_obs[0].score >= 60 else "VALID",
                 }
+                level_source = "ORDER_BLOCK"
         elif is_bear_bias:
             # 1. Nearest unmitigated Bearish FVG
             nearest_fvg = fvg_data["nearest"].get("bearish_fvg")
-            if nearest_fvg:
+            if nearest_fvg and nearest_fvg.get("entry_zone"):
                 entry_zone = nearest_fvg.get("entry_zone")
+                level_source = "FVG"
             # 2. Fallback ONLY to Bearish Breaker (NEVER Bullish Breaker!)
             if not entry_zone:
                 bear_brk = fvg_data["nearest"].get("bearish_breaker")
-                if bear_brk:
+                if bear_brk and bear_brk.get("entry_zone"):
                     entry_zone = bear_brk.get("entry_zone")
+                    level_source = "BREAKER"
             # 3. Fallback to Best Bearish Order Block above/at current price
             valid_bear_obs = [s for s in aligned_obs if float(s.ob.high) >= current_price * 0.998]
             if not entry_zone and valid_bear_obs:
@@ -786,6 +947,7 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     "risk_pct": round(ob_risk / ob_entry * 100, 3) if ob_entry > 0 else 0.5,
                     "quality": "GOOD" if aligned_obs[0].score >= 60 else "VALID",
                 }
+                level_source = "ORDER_BLOCK"
 
         # 4. Final Mathematical Invariant Guard (Prevents BUY with Short SL/TP or SELL with Long SL/TP)
         if entry_zone and (is_bull_bias or is_bear_bias):
@@ -804,6 +966,7 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     or (abs(current_price - e_px) > atr_val * 6)
                 )
                 if invalid_geom:
+                    level_source = "ATR_FALLBACK"
                     e_px = round(current_price - atr_val * 0.35, 6)
                     risk_u = max(atr_val * 0.85, e_px * 0.003)
                     sl_px  = round(e_px - risk_u, 6)
@@ -825,6 +988,7 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     or (abs(current_price - e_px) > atr_val * 6)
                 )
                 if invalid_geom:
+                    level_source = "ATR_FALLBACK"
                     e_px = round(current_price + atr_val * 0.35, 6)
                     risk_u = max(atr_val * 0.85, e_px * 0.003)
                     sl_px  = round(e_px + risk_u, 6)
@@ -842,6 +1006,8 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         if entry_zone and (is_bull_bias or is_bear_bias) and not macro_restricted and not is_synthetic:
             trade_plan = {
                 "bias":         bias_direction,
+                "direction":    "BUY" if is_bull_bias else "SELL",
+                "level_source": level_source,
                 "entry":        entry_zone.get("entry"),
                 "stop_loss":    entry_zone.get("stop_loss"),
                 "tp1":          entry_zone.get("tp1"),
@@ -1197,12 +1363,27 @@ async def get_wyckoff(req: WyckoffRequest):
             "timeframe": req.timeframe,
             "schematic": result.schematic,
             "phase": result.phase,
+            "phase_confidence": result.phase_confidence,
             "is_actionable": result.is_actionable,
             "signal": result.signal,
-            "events": [{"name": e.name, "description": e.description} for e in result.events],
+            "events": [
+                {
+                    "name": e.name,
+                    "description": e.description,
+                    "bar_idx": e.bar_idx,
+                    "price": round(float(e.price), 6),
+                    "phase": e.phase,
+                }
+                for e in result.events
+            ],
             "description": result.description,
             "range_high": result.trading_range_high,
             "range_low": result.trading_range_low,
+            "cause_bars": result.cause_bars,
+            "effect_projection": result.effect_projection,
+            "spring_detected": result.spring_detected,
+            "utad_detected": result.utad_detected,
+            "spring_price": result.spring_price,
         }
     except Exception as e:
         logger.exception("Wyckoff error")
@@ -1211,7 +1392,7 @@ async def get_wyckoff(req: WyckoffRequest):
 
 @router.post("/options-perps")
 async def get_options_perps(req: OptionsPerpsRequest):
-    """Options & perps analysis connected to live Binance/OKX perpetual futures feeds."""
+    """Options & perps analysis connected to REAL live Binance/OKX perpetuals + Deribit/OKX options feeds."""
     try:
         df_raw = await _data_engine.get_candles(req.symbol, "1d", limit=35)
         if df_raw is None or df_raw.empty:
@@ -1220,41 +1401,51 @@ async def get_options_perps(req: OptionsPerpsRequest):
         df, data_source, is_synthetic = _prep_df(df_raw, "1d")
         spot_price = float(df["close"].iloc[-1])
 
-        # Realized 30-day annualized volatility
+        # Realized 30-day annualized volatility (explicitly labeled as RV, never spoofed as IV)
         returns = df["close"].pct_change().dropna()
-        hist_vol = float(returns.std() * (365 ** 0.5)) if len(returns) > 1 else 0.5
+        realized_vol_30d_pct = round(float(returns.std() * (365 ** 0.5)) * 100.0, 2) if len(returns) > 1 else None
 
-        # Fetch live perpetual futures metrics (Binance Futures -> OKX Swap fallback)
-        perp_snap = await _fetch_live_perp_snapshot(req.symbol, spot_price, df)
+        # Fetch live perpetual futures + live options market data in parallel
+        perp_snap, live_options = await asyncio.gather(
+            _fetch_live_perp_snapshot(req.symbol, spot_price, df),
+            _fetch_live_options_snapshot(req.symbol, spot_price),
+        )
         live_funding = perp_snap["funding_8h_pct"]
         live_ls = perp_snap["ls_ratio"]
         live_mark = perp_snap["mark_price"]
         live_oi_trend = perp_snap["oi_trend"]
+        live_oi_change = perp_snap.get("oi_change_pct")
 
         result = _options_engine.analyze(
             spot_price=spot_price,
-            iv_30d=hist_vol if hist_vol > 0 else 0.5,
-            funding_rate_8h=live_funding if live_funding is not None else 0.0,
-            long_short_ratio=live_ls if live_ls is not None else 1.0,
+            iv_30d=None,
+            funding_rate_8h=live_funding,
+            long_short_ratio=live_ls,
             perp_price=live_mark,
-            oi_trend=live_oi_trend if live_oi_trend != "UNAVAILABLE" else "STABLE",
+            oi_trend=live_oi_trend,
+            live_options=live_options,
         )
 
         has_live_perp = perp_snap["source"] is not None
-        disclaimer = (
-            None
-            if has_live_perp
-            else "Live exchange derivatives feed sedang tidak terjangkau; metrik perpetual ditampilkan sebagai N/A."
-        )
+        has_live_opt = bool(result.options_available)
+        disclaimer_parts = []
+        if not has_live_perp:
+            disclaimer_parts.append("Live perpetuals feed (Binance/OKX) sedang tidak terjangkau; metrik perpetual ditampilkan sebagai N/A.")
+        if not has_live_opt:
+            disclaimer_parts.append(f"Tidak ada pasar opsi publik aktif (Deribit/OKX) untuk {req.symbol.upper()} — metrik Max Pain, PCR, dan Skew tidak disintesis.")
+        disclaimer = " ".join(disclaimer_parts) if disclaimer_parts else None
 
         return {
             "symbol": req.symbol.upper(),
             "data_source": data_source,
             "is_synthetic": is_synthetic,
             "perp_source": perp_snap["source"] or "unavailable",
+            "options_available": has_live_opt,
+            "options_source": result.options_source,
             "spot_price": result.spot_price,
             "mark_price": live_mark,
-            "iv_30d_pct": round(result.iv_30d, 2),
+            "iv_30d_pct": result.iv_30d,
+            "realized_vol_30d_pct": realized_vol_30d_pct,
             "put_call_ratio": result.put_call_ratio,
             "max_pain": result.max_pain_strike,
             "skew_pct": result.skew,
@@ -1265,6 +1456,7 @@ async def get_options_perps(req: OptionsPerpsRequest):
             "funding_annualized": result.perp.funding_annualized if (result.perp and live_funding is not None) else None,
             "funding_sentiment": result.perp.funding_sentiment if (result.perp and live_funding is not None) else "UNAVAILABLE",
             "oi_trend": live_oi_trend,
+            "oi_change_pct": live_oi_change,
             "open_interest_usd": round(perp_snap["oi_usd"], 2) if perp_snap["oi_usd"] is not None else None,
             "open_interest_coins": round(perp_snap["oi_coins"], 2) if perp_snap["oi_coins"] is not None else None,
             "long_short_ratio": round(live_ls, 3) if live_ls is not None else None,

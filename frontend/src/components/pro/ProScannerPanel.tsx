@@ -88,7 +88,15 @@ export function ProScannerPanel({
   const [data, setData] = useState<ScanResult[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isScanning, setIsScanning] = useState(false);
-  const [entryTf, setEntryTf] = useState(defaultTf);
+  const [entryTf, setEntryTf] = useState(
+    (["15m", "1h", "4h"] as const).includes(defaultTf as any) ? defaultTf : "1h"
+  );
+  // Sync Scanner TF when Global Timeframe changes to a supported scanner TF
+  useEffect(() => {
+    if ((["15m", "1h", "4h"] as const).includes(defaultTf as any)) {
+      setEntryTf(defaultTf);
+    }
+  }, [defaultTf]);
   const [trendFilter, setTrendFilter] = useState<"ALL" | "BULLISH" | "BEARISH">("ALL");
   const [gradeFilter, setGradeFilter] = useState<"READY" | "A+" | "VALID" | "ALL">("READY");
   const [kzData, setKzData] = useState<KZData | null>(null);

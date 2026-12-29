@@ -65,7 +65,7 @@ function GaugeArc({ value, max = 100, color }: { value: number; max?: number; co
 
 export function PositionSizingCalculator({ symbol = "BTCUSDT", timeframe = "1h", initialData }: { symbol?: string; timeframe?: string; initialData?: any }) {
   const [form, setForm] = useState({
-    account_balance: typeof window !== "undefined" ? (localStorage.getItem("psCalc_balance") || "") : "",
+    account_balance: "",
     risk_pct: "1",
     entry: "",
     stop_loss: "",
@@ -80,26 +80,38 @@ export function PositionSizingCalculator({ symbol = "BTCUSDT", timeframe = "1h",
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState("");
   const [btLoading, setBtLoading] = useState(false);
+  const [garchNote, setGarchNote] = useState("");
+
+  // Load persisted account balance on client mount (prevents SSR hydration mismatch)
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("psCalc_balance");
+      if (saved) setForm(f => ({ ...f, account_balance: f.account_balance || saved }));
+    } catch {}
+  }, []);
 
   // Persist account balance to localStorage
   useEffect(() => {
     if (form.account_balance) {
-      localStorage.setItem("psCalc_balance", form.account_balance);
+      try { localStorage.setItem("psCalc_balance", form.account_balance); } catch {}
     }
   }, [form.account_balance]);
 
-  // Load from initialData when passed
+  // Load from initialData when passed — supports BOTH `direction` (Scanner) and `bias` (Confluence)
   useEffect(() => {
     if (initialData) {
+      const rawDir = String(initialData.direction || initialData.bias || "BUY").toUpperCase();
+      const normalizedDir = (rawDir === "SELL" || rawDir === "SHORT" || rawDir === "STRONG_SELL") ? "SELL" : "BUY";
       setForm(f => ({
         ...f,
-        entry: initialData.entry ? initialData.entry.toString() : f.entry,
-        stop_loss: initialData.stop_loss ? initialData.stop_loss.toString() : f.stop_loss,
-        take_profit_1: initialData.tp1 ? initialData.tp1.toString() : f.take_profit_1,
-        take_profit_2: initialData.tp2 ? initialData.tp2.toString() : f.take_profit_2,
-        take_profit_3: initialData.tp3 ? initialData.tp3.toString() : f.take_profit_3,
-        direction: (initialData.bias === "SELL" || initialData.bias === "STRONG_SELL") ? "SELL" : "BUY"
+        entry: initialData.entry != null ? String(initialData.entry) : f.entry,
+        stop_loss: initialData.stop_loss != null ? String(initialData.stop_loss) : f.stop_loss,
+        take_profit_1: initialData.tp1 != null ? String(initialData.tp1) : f.take_profit_1,
+        take_profit_2: initialData.tp2 != null ? String(initialData.tp2) : f.take_profit_2,
+        take_profit_3: initialData.tp3 != null ? String(initialData.tp3) : f.take_profit_3,
+        direction: normalizedDir,
       }));
+      setError("");
     }
   }, [initialData]);
 
@@ -142,19 +154,30 @@ export function PositionSizingCalculator({ symbol = "BTCUSDT", timeframe = "1h",
       return;
     }
     setLoading(true);
+    setError("");
+    setGarchNote("");
     try {
+      // Use the active timeframe (not hardcoded 1d!) so intraday traders get timeframe-accurate volatility SL
       const res = await window.fetch(`${API_URL}/api/v1/pro/volatility`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ symbol, timeframe: "1d", limit: 100 }),
+        body: JSON.stringify({ symbol, timeframe, limit: 120 }),
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data.atr_equivalent) {
         const entryPrice = parseFloat(form.entry);
-        const sl = form.direction === "BUY" ? entryPrice - data.atr_equivalent : entryPrice + data.atr_equivalent;
-        set("stop_loss", sl.toFixed(5));
+        // 1.5x GARCH 1-sigma bar move for breathing room beyond noise
+        const slDist = Number(data.atr_equivalent) * 1.5;
+        const sl = form.direction === "BUY" ? entryPrice - slDist : entryPrice + slDist;
+        if (sl <= 0) {
+          setError("Calculated GARCH SL <= 0; check entry price.");
+        } else {
+          set("stop_loss", sl.toFixed(entryPrice < 1 ? 6 : 4));
+          setGarchNote(`GARCH(1,1) ${timeframe.toUpperCase()} · 1.5σ (${Number(data.current_vol_daily || 0).toFixed(2)}%/bar · ${data.vol_regime})`);
+        }
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      setError(e.message || "Failed to fetch GARCH volatility");
     } finally {
       setLoading(false);
     }
@@ -176,19 +199,45 @@ export function PositionSizingCalculator({ symbol = "BTCUSDT", timeframe = "1h",
       setError("Fill Account Balance, Entry, and Stop Loss.");
       return;
     }
+    const entryVal = parseFloat(entry);
+    const slVal = parseFloat(stop_loss);
+    if (isNaN(entryVal) || isNaN(slVal) || entryVal <= 0 || slVal <= 0) {
+      setError("Entry dan Stop Loss harus berupa angka positif.");
+      return;
+    }
+    if (form.direction === "BUY" && slVal >= entryVal) {
+      setError(`Untuk posisi BUY/LONG, Stop Loss (${slVal}) harus lebih rendah dari Entry (${entryVal}).`);
+      return;
+    }
+    if (form.direction === "SELL" && slVal <= entryVal) {
+      setError(`Untuk posisi SELL/SHORT, Stop Loss (${slVal}) harus lebih tinggi dari Entry (${entryVal}).`);
+      return;
+    }
+
+    const tps: number[] = [];
+    for (const [idx, raw] of [[1, form.take_profit_1], [2, form.take_profit_2], [3, form.take_profit_3]] as const) {
+      if (!raw) continue;
+      const tpVal = parseFloat(raw);
+      if (isNaN(tpVal) || tpVal <= 0) continue;
+      if (form.direction === "BUY" && tpVal <= entryVal) {
+        setError(`Untuk posisi BUY/LONG, TP${idx} (${tpVal}) harus lebih tinggi dari Entry (${entryVal}).`);
+        return;
+      }
+      if (form.direction === "SELL" && tpVal >= entryVal) {
+        setError(`Untuk posisi SELL/SHORT, TP${idx} (${tpVal}) harus lebih rendah dari Entry (${entryVal}).`);
+        return;
+      }
+      tps.push(tpVal);
+    }
+
     setError("");
     setLoading(true);
     try {
-      const tps: number[] = [];
-      if (form.take_profit_1) tps.push(parseFloat(form.take_profit_1));
-      if (form.take_profit_2) tps.push(parseFloat(form.take_profit_2));
-      if (form.take_profit_3) tps.push(parseFloat(form.take_profit_3));
-
       const body: any = {
         account_balance: parseFloat(account_balance),
         risk_pct:        parseFloat(risk_pct),
-        entry:           parseFloat(entry),
-        stop_loss:       parseFloat(stop_loss),
+        entry:           entryVal,
+        stop_loss:       slVal,
         direction:       form.direction,
         win_rate:        parseFloat(form.win_rate) / 100,
         avg_rr:          parseFloat(form.avg_rr),
@@ -308,15 +357,18 @@ export function PositionSizingCalculator({ symbol = "BTCUSDT", timeframe = "1h",
           />
           <button 
             onClick={fetchGarchSL}
-            title="Auto-fill Volatility (GARCH/ATR) Stop Loss"
+            title={`Auto-fill GARCH(1,1) Volatility Stop Loss untuk timeframe ${timeframe.toUpperCase()}`}
             style={{ 
               position: "absolute", right: 6, top: 21, background: "rgba(99,102,241,0.15)", 
               border: "1px solid rgba(99,102,241,0.3)", color: "#818cf8", borderRadius: 4, 
               padding: "3px 8px", fontSize: "0.6rem", cursor: "pointer", fontWeight: 700 
             }}
           >
-            {loading ? "..." : "GARCH SL"}
+            {loading ? "..." : `GARCH SL (${timeframe})`}
           </button>
+          {garchNote && (
+            <div style={{ fontSize: "0.56rem", color: "#818cf8", marginTop: 4 }}>{garchNote}</div>
+          )}
         </div>
 
         {/* Take Profits — Bug #3 fix: TP1/TP2/TP3 */}

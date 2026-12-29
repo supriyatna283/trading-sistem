@@ -64,11 +64,14 @@ function ChartsPageContent() {
   const [searchInput, setSearchInput] = useState("");
   const [allSymbols, setAllSymbols] = useState<string[]>([]);
   const [selectedSetup, setSelectedSetup] = useState<SetupOverlay | null>(null);
-  const [chartContext, setChartContext] = useState<{ lastPrice: number | null; fibData: any }>({
+  const [chartContext, setChartContext] = useState<{ lastPrice: number | null; fibData: any; adr?: number }>({
     lastPrice: null,
     fibData: null,
+    adr: undefined,
   });
+  const [noteKeyLevels, setNoteKeyLevels] = useState<{ label: string; price: number }[]>([]);
   const [isMTFGrid, setIsMTFGrid] = useState(false);
+  const [mtfLayout, setMtfLayout] = useState<"2x1" | "2x2" | "4x2">("2x2");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showWatchlist, setShowWatchlist] = useState(true);
   const [watchlist, setWatchlist] = useState<string[]>([]);
@@ -80,7 +83,7 @@ function ChartsPageContent() {
   const [showSearch, setShowSearch] = useState(false);
   const [activeTimeframe, setActiveTimeframe] = useState(initTf);
   const [showAIPanel, setShowAIPanel] = useState(initAi);
-  const [showScreener, setShowScreener] = useState(!searchParams.get("symbol"));
+  const [showScreener, setShowScreener] = useState(false); // Do not auto-block chart on page load
   const [showNotes, setShowNotes] = useState(false);
   const [showICT,   setShowICT]   = useState(false);  // ICT Context Panel
   // FIX #9: Live prices for watchlist
@@ -123,7 +126,7 @@ function ChartsPageContent() {
     fetchData();
   }, []);
 
-  // FIX #9: Poll live prices for watchlist every 10 seconds via Binance miniTicker API
+  // Poll live prices for watchlist every 15s via backend proxy (OKX -> Binance fallback)
   useEffect(() => {
     if (!showWatchlist) return;
     const allPairs = [...new Set([...watchlist, ...QUICK_PAIRS.slice(0, 10)])];
@@ -131,17 +134,14 @@ function ChartsPageContent() {
 
     const fetchPrices = async () => {
       try {
-        const symbols = JSON.stringify(allPairs);
-        const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbols=${encodeURIComponent(symbols)}&type=MINI`);
+        const res = await fetch(`${API_URL}/api/v1/market/tickers?symbols=${encodeURIComponent(allPairs.join(","))}`);
         if (!res.ok) return;
-        const data = await res.json();
+        const json = await res.json();
         const prices: Record<string, { price: number; chg: number }> = {};
-        (Array.isArray(data) ? data : []).forEach((t: any) => {
-          const last = parseFloat(t.lastPrice);
-          const open = parseFloat(t.openPrice);
+        (Array.isArray(json.tickers) ? json.tickers : []).forEach((t: any) => {
           prices[t.symbol] = {
-            price: last,
-            chg: open > 0 ? ((last - open) / open) * 100 : 0,
+            price: Number(t.lastPrice),
+            chg: Number(t.priceChangePercent),
           };
         });
         setWatchlistPrices(prices);
@@ -149,13 +149,27 @@ function ChartsPageContent() {
     };
 
     fetchPrices();
-    const timer = setInterval(fetchPrices, 10000);
+    const timer = setInterval(fetchPrices, 15000);
     return () => clearInterval(timer);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showWatchlist, watchlist]);
 
+  // Preload Symbol Notes key levels for active symbol so they plot on chart even when Notes drawer is closed
+  useEffect(() => {
+    api.getNote(selectedSymbol)
+      .then(res => setNoteKeyLevels(res?.note?.key_levels || []))
+      .catch(() => setNoteKeyLevels([]));
+  }, [selectedSymbol]);
 
-  const fetchMTFData = useCallback(async (sym: string) => {
+
+  const visibleMtfTimeframes =
+    mtfLayout === "2x1"
+      ? [{ tf: "4h", label: "4H" }, { tf: "15m", label: "15m" }]
+      : mtfLayout === "2x2"
+        ? [{ tf: "1d", label: "1D" }, { tf: "4h", label: "4H" }, { tf: "1h", label: "1H" }, { tf: "15m", label: "15m" }]
+        : MTF_TIMEFRAMES;
+
+  const fetchMTFData = useCallback(async (sym: string, tfs: { tf: string; label: string }[]) => {
     if (mtfAbortRef.current) mtfAbortRef.current.abort();
     const controller = new AbortController();
     mtfAbortRef.current = controller;
@@ -163,7 +177,7 @@ function ChartsPageContent() {
     setMtfData({});
     try {
       const results = await Promise.all(
-        MTF_TIMEFRAMES.map(({ tf }) =>
+        tfs.map(({ tf }) =>
           fetch(`${API_URL}/api/v1/market/candles/${sym}?timeframe=${tf}&limit=200`, { signal: controller.signal })
             .then(r => r.json())
             .then(j => ({
@@ -188,12 +202,12 @@ function ChartsPageContent() {
   }, []);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const debouncedFetchMTF = useCallback(debounce((sym: string) => fetchMTFData(sym), 300), [fetchMTFData]);
+  const debouncedFetchMTF = useCallback(debounce((sym: string, tfs: { tf: string; label: string }[]) => fetchMTFData(sym, tfs), 250), [fetchMTFData]);
 
   useEffect(() => {
-    if (isMTFGrid) debouncedFetchMTF(selectedSymbol);
+    if (isMTFGrid) debouncedFetchMTF(selectedSymbol, visibleMtfTimeframes);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMTFGrid, selectedSymbol]);
+  }, [isMTFGrid, selectedSymbol, mtfLayout]);
 
   // Keyboard shortcut: '/' to open search
   useEffect(() => {
@@ -266,9 +280,9 @@ function ChartsPageContent() {
               <span id="symbol-pill-caret">▾</span>
             </button>
 
-            {/* TF selector */}
+            {/* TF selector (single clean bar — internal chart TF bar hidden) */}
             <div style={{ display: "flex", gap: 3 }}>
-              {["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"].map(tf => (
+              {["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"].map(tf => (
                 <button
                   key={tf}
                   onClick={() => setActiveTimeframe(tf)}
@@ -279,7 +293,7 @@ function ChartsPageContent() {
               ))}
             </div>
 
-            {/* MTF toggle */}
+            {/* MTF toggle + layout selector */}
             <button
               onClick={() => setIsMTFGrid(!isMTFGrid)}
               className={`icon-btn${isMTFGrid ? " icon-btn-active-purple" : ""}`}
@@ -287,6 +301,20 @@ function ChartsPageContent() {
             >
               <span style={{ fontSize: "0.75rem" }}>⊞</span> MTF
             </button>
+            {isMTFGrid && (
+              <div style={{ display: "flex", gap: 2 }}>
+                {(["2x1", "2x2", "4x2"] as const).map(lay => (
+                  <button
+                    key={lay}
+                    onClick={() => setMtfLayout(lay)}
+                    className={`tf-btn${mtfLayout === lay ? " tf-btn-active" : ""}`}
+                    title={`MTF Grid ${lay}`}
+                  >
+                    {lay}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Screener toggle */}
             <button
@@ -521,12 +549,30 @@ function ChartsPageContent() {
                     </div>
                   </div>
                 )}
-                <div id="mtf-grid">
-                  {MTF_TIMEFRAMES.map(({ tf, label }) => {
+                <div
+                  id="mtf-grid"
+                  style={{
+                    gridTemplateColumns: mtfLayout === "2x1" ? "repeat(2, minmax(0, 1fr))" : mtfLayout === "2x2" ? "repeat(2, minmax(0, 1fr))" : undefined,
+                    gridTemplateRows: mtfLayout === "2x1" ? "1fr" : mtfLayout === "2x2" ? "repeat(2, minmax(220px, 1fr))" : undefined,
+                  }}
+                >
+                  {visibleMtfTimeframes.map(({ tf, label }) => {
                     const cell = mtfData[tf];
                     return (
                       <div key={`${tf}-${refreshKey}`} style={{ position: "relative", minHeight: 0 }}>
                         <div className="mtf-label">{label}</div>
+                        <button
+                          onClick={() => { setActiveTimeframe(tf); setIsMTFGrid(false); }}
+                          title={`Maximize ${label}`}
+                          style={{
+                            position: "absolute", top: 6, right: 8, zIndex: 12,
+                            background: "rgba(59,130,246,0.16)", border: "1px solid rgba(59,130,246,0.4)",
+                            color: "#93c5fd", borderRadius: 5, padding: "1px 6px",
+                            fontSize: "0.62rem", fontWeight: 800, cursor: "pointer",
+                          }}
+                        >
+                          ⛶ {label}
+                        </button>
                         {cell && (
                           <TradingViewChart
                             symbol={selectedSymbol}
@@ -549,8 +595,10 @@ function ChartsPageContent() {
                 key={`${refreshKey}-${selectedSymbol}`}
                 symbol={selectedSymbol}
                 setup={selectedSetup}
+                noteKeyLevels={noteKeyLevels}
                 autoFetchSMC={true}
                 timeframeInterval={activeTimeframe}
+                hideInternalTimeframes={true}
                 onTimeframeChange={setActiveTimeframe}
                 onContextChange={setChartContext}
               />
@@ -564,6 +612,7 @@ function ChartsPageContent() {
             <SymbolNotesPanel
               symbol={selectedSymbol}
               onClose={() => setShowNotes(false)}
+              onKeyLevelsChange={setNoteKeyLevels}
             />
           )}
 
@@ -578,6 +627,7 @@ function ChartsPageContent() {
                 symbol={selectedSymbol}
                 currentPrice={chartContext.lastPrice ?? watchlistPrices[selectedSymbol]?.price ?? null}
                 fibData={chartContext.fibData}
+                adr={chartContext.adr}
               />
             </div>
           )}
@@ -894,7 +944,7 @@ function ChartsPageContent() {
         <MarketScreenerModal 
           onClose={() => setShowScreener(false)}
           onSelect={(sym) => {
-            setSelectedSymbol(sym);
+            selectSymbol(sym); // Clears previous symbol's selectedSetup & chartContext!
             setShowScreener(false);
             if (!watchlist.includes(sym)) {
               addToWatchlist(sym);

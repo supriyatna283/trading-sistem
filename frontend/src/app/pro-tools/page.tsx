@@ -15,8 +15,9 @@ import { MarketStructurePanel } from "@/components/pro/MarketStructurePanel";
 import { WyckoffPanel } from "@/components/pro/WyckoffPanel";
 import { OptionsPerpsPanel } from "@/components/pro/OptionsPerpsPanel";
 import { ConditionalAlertWidget } from "@/components/pro/ConditionalAlertWidget";
+import { ProChart, ProChartMode } from "@/components/pro/ProChart";
 import { API_URL } from "@/lib/utils";
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 
 // ── Symbols & Search ──────────────────────────────────────────────────────────
 const TOP_SYMBOLS = ["BTCUSDT", "ETHUSDT", "XAUUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "ADAUSDT"];
@@ -67,21 +68,21 @@ function WAToast({ msg, onClose }: { msg: string; onClose: () => void }) {
 // ── Symbol Free-Text Input ─────────────────────────────────────────────────────
 function SymbolSearch({ current, onSelect }: { current: string; onSelect: (s: string) => void }) {
   const [draft, setDraft] = useState(current);
+  const [focused, setFocused] = useState(false);
 
-  // Sync if parent changes symbol externally
-  if (draft !== current && document.activeElement?.id !== "pair-input") {
-    setDraft(current);
-  }
+  // Sync cleanly via useEffect (fixes state mutation during render & SSR document access)
+  useEffect(() => {
+    if (!focused) setDraft(current);
+  }, [current, focused]);
 
   const commit = () => {
     const val = draft.trim().toUpperCase();
     if (val.length >= 2) {
-      // Append USDT if user typed just the base (e.g. "BTC" → "BTCUSDT")
       const normalized = val.endsWith("USDT") ? val : val + "USDT";
       onSelect(normalized);
       setDraft(normalized);
     } else {
-      setDraft(current); // revert on empty input
+      setDraft(current);
     }
   };
 
@@ -90,8 +91,9 @@ function SymbolSearch({ current, onSelect }: { current: string; onSelect: (s: st
       id="pair-input"
       value={draft}
       onChange={e => setDraft(e.target.value.toUpperCase())}
-      onBlur={commit}
-      onKeyDown={e => { if (e.key === "Enter") { (e.target as HTMLInputElement).blur(); commit(); } }}
+      onFocus={e => { setFocused(true); e.target.style.border = "1px solid rgba(99,102,241,0.6)"; }}
+      onBlur={e => { setFocused(false); e.target.style.border = "1px solid rgba(255,255,255,0.12)"; commit(); }}
+      onKeyDown={e => { if (e.key === "Enter") { (e.target as HTMLInputElement).blur(); } }}
       placeholder="e.g. BTCUSDT"
       title="Ketik nama pair lalu tekan Enter"
       style={{
@@ -108,7 +110,6 @@ function SymbolSearch({ current, onSelect }: { current: string; onSelect: (s: st
         outline: "none",
         transition: "border 0.2s",
       }}
-      onFocus={e => (e.target.style.border = "1px solid rgba(99,102,241,0.6)")}
     />
   );
 }
@@ -122,6 +123,19 @@ export default function ProToolsPage() {
   const [toast, setToast] = useState<string | null>(null);
   const [sendingWA, setSendingWA] = useState(false);
   const [tradePlanContext, setTradePlanContext] = useState<any>(null);
+  const [showVisualChart, setShowVisualChart] = useState(true);
+
+  const TAB_CHART_MODE: Partial<Record<Tab, ProChartMode>> = {
+    "confluence": "full",
+    "pd-zones": "pd-zones",
+    "sweep": "sweep",
+    "ob-strength": "ob-strength",
+    "fvg-breaker": "fvg-breaker",
+    "market-structure": "market-structure",
+    "wyckoff": "wyckoff",
+    "killzone": "killzone",
+  };
+  const activeChartMode = TAB_CHART_MODE[activeTab];
 
   const handleLoadTradePlan = useCallback((plan: any) => {
     setTradePlanContext(plan);
@@ -273,15 +287,35 @@ export default function ProToolsPage() {
       </div>
 
       {/* ── Active Tab Info ── */}
-      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 14px", borderRadius: 10, background: `${active.color}08`, border: `1px solid ${active.color}20`, marginBottom: 20 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 14px", borderRadius: 10, background: `${active.color}08`, border: `1px solid ${active.color}20`, marginBottom: 16 }}>
         <div>
           <div style={{ fontWeight: 700, fontSize: "0.8rem", color: active.color }}>{active.label}</div>
           <div style={{ fontSize: "0.62rem", color: "var(--text-muted)" }}>{active.desc} · {symbol} · {timeframe}</div>
         </div>
-        {sendingWA && (
-          <div style={{ marginLeft: "auto", fontSize: "0.65rem", color: "#10b981" }}>Sending WA...</div>
-        )}
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
+          {activeChartMode && (
+            <button
+              onClick={() => setShowVisualChart(v => !v)}
+              style={{
+                padding: "5px 12px", borderRadius: 8, fontSize: "0.68rem", fontWeight: 800, cursor: "pointer",
+                background: showVisualChart ? "rgba(59,130,246,0.16)" : "rgba(255,255,255,0.04)",
+                border: `1px solid ${showVisualChart ? "rgba(59,130,246,0.4)" : "rgba(255,255,255,0.1)"}`,
+                color: showVisualChart ? "#60a5fa" : "var(--text-muted)",
+              }}
+            >
+              📈 {showVisualChart ? "Hide Visual Chart" : "Show Visual Chart"}
+            </button>
+          )}
+          {sendingWA && (
+            <div style={{ fontSize: "0.65rem", color: "#10b981" }}>Sending WA...</div>
+          )}
+        </div>
       </div>
+
+      {/* ── Integrated Interactive ProChart (synced to active ICT tab + Global Symbol/TF) ── */}
+      {showVisualChart && activeChartMode && (
+        <ProChart symbol={symbol} timeframe={timeframe} htf={htf} mode={activeChartMode} />
+      )}
 
       {/* ══════════════════════════════════════════════
           LIVE SCANNER TAB (Kept mounted for instant return, paused when hidden)
@@ -358,16 +392,16 @@ export default function ProToolsPage() {
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <KillzoneTimer />
               <div style={{ padding: 20, borderRadius: 14, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
-                <div style={{ fontWeight: 800, fontSize: "0.85rem", marginBottom: 14 }}>🎯 ICT Killzone Rules</div>
+                <div style={{ fontWeight: 800, fontSize: "0.85rem", marginBottom: 14 }}>🎯 ICT Killzone Rules (NY EST/EDT Auto-DST)</div>
                 {[
-                  { session: "🌏 ASIA (00-07 UTC)", rule: "Observe range. Mark Asia High (AH) & Low (AL) — these become liquidity targets." },
-                  { session: "🇬🇧 LONDON OPEN (07-10 UTC)", rule: "Sweeps Asia range (Judas Swing) then reverses to real direction." },
-                  { session: "🏙️ LONDON (10-12 UTC)", rule: "Continuation of London. Manage open positions." },
-                  { session: "🗽 NY OPEN (12-15 UTC)", rule: "Most powerful. Confirms or reverses London. Best setup window." },
-                  { session: "📈 NY AM (15-17 UTC)", rule: "Trend continuation after NY Open." },
-                  { session: "🍔 NY LUNCH (17-19 UTC)", rule: "Low liquidity. Choppy — avoid new entries." },
-                  { session: "🌅 NY PM (19-21 UTC)", rule: "Late NY. Only high-quality continuation setups." },
-                  { session: "😴 DEAD ZONE (21-24 UTC)", rule: "Low volume. No new entries." },
+                  { session: "🌏 ASIA (20:00–00:00 NY)", rule: "Observe range. Mark Asia High (AH) & Low (AL) — these become liquidity targets." },
+                  { session: "🇬🇧 LONDON OPEN KZ (02:00–05:00 NY)", rule: "Sweeps Asia range (Judas Swing) then reverses to real direction." },
+                  { session: "🏙️ LONDON CONT. (05:00–07:00 NY)", rule: "Continuation of London. Manage open positions." },
+                  { session: "🗽 NY OPEN KZ (07:00–10:00 NY)", rule: "Most powerful window. Confirms or reverses London. Best setup window." },
+                  { session: "📈 NY AM / SILVER BULLET (10:00–12:00 NY)", rule: "Trend continuation & Silver Bullet FVG window." },
+                  { session: "🍔 NY LUNCH (12:00–14:00 NY)", rule: "Low liquidity. Choppy — avoid new entries." },
+                  { session: "🌅 NY PM (14:00–16:00 NY)", rule: "Late NY. Only high-quality continuation setups." },
+                  { session: "😴 DEAD ZONE (16:00–20:00 NY)", rule: "Low volume. No new entries." },
                 ].map(({ session, rule }) => (
                   <div key={session} style={{ marginBottom: 8, padding: "9px 12px", borderRadius: 8, background: "rgba(255,255,255,0.02)", border: "1px solid rgba(255,255,255,0.05)" }}>
                     <div style={{ fontSize: "0.7rem", fontWeight: 700, color: "#fff", marginBottom: 2 }}>{session}</div>

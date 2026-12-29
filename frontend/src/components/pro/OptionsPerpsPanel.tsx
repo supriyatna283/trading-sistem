@@ -1,17 +1,20 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { API_URL } from "@/lib/utils";
 
 interface OptionsPerpsData {
   symbol: string;
   perp_source?: string;
+  options_available?: boolean;
+  options_source?: string | null;
   spot_price: number;
   mark_price?: number | null;
-  iv_30d_pct: number;
-  put_call_ratio: number;
-  max_pain: number;
-  skew_pct: number;
+  iv_30d_pct: number | null;
+  realized_vol_30d_pct?: number | null;
+  put_call_ratio: number | null;
+  max_pain: number | null;
+  skew_pct: number | null;
   options_bias: string;
   signals?: string[];
   confluence_score?: number;
@@ -19,6 +22,7 @@ interface OptionsPerpsData {
   funding_annualized?: number | null;
   funding_sentiment: string;
   oi_trend: string;
+  oi_change_pct?: number | null;
   open_interest_usd?: number | null;
   open_interest_coins?: number | null;
   long_short_ratio: number | null;
@@ -33,7 +37,7 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
@@ -50,16 +54,16 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
     } finally {
       setLoading(false);
     }
-  };
+  }, [symbol]);
 
   useEffect(() => {
     if (autoLoad && symbol) {
       fetchData();
     }
-  }, [symbol, autoLoad]);
+  }, [symbol, autoLoad, fetchData]);
 
   if (loading) {
-    return <div style={{ padding: 20, color: "var(--text-muted)", fontSize: "0.8rem" }}>⏳ Loading Funding Rate & OI...</div>;
+    return <div style={{ padding: 20, color: "var(--text-muted)", fontSize: "0.8rem" }}>⏳ Loading Live Perpetuals &amp; Options...</div>;
   }
 
   if (error) {
@@ -68,15 +72,25 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
 
   if (!data) return null;
 
+  const hasOptions = Boolean(data.options_available);
+
   return (
     <div style={{ padding: 24, borderRadius: 16, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 20 }}>
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
             <span style={{ fontSize: "1.2rem" }}>📈</span>
-            <span style={{ fontWeight: 800, fontSize: "1rem", color: "#fff" }}>Options & Perpetuals Edge — {data.symbol}</span>
-            <span style={{ fontSize: "0.65rem", padding: "2px 6px", borderRadius: 4, background: "rgba(99,102,241,0.1)", color: "#818cf8", border: "1px solid rgba(99,102,241,0.3)" }}>
-              {data.perp_source && data.perp_source !== "unavailable" ? `LIVE (${data.perp_source.toUpperCase()})` : "Crypto Edge"}
+            <span style={{ fontWeight: 800, fontSize: "1rem", color: "#fff" }}>Options &amp; Perpetuals Edge — {data.symbol}</span>
+            <span style={{ fontSize: "0.62rem", padding: "2px 7px", borderRadius: 4, background: "rgba(99,102,241,0.12)", color: "#818cf8", border: "1px solid rgba(99,102,241,0.3)", fontWeight: 800 }}>
+              PERP: {data.perp_source && data.perp_source !== "unavailable" ? data.perp_source.toUpperCase() : "N/A"}
+            </span>
+            <span style={{
+              fontSize: "0.62rem", padding: "2px 7px", borderRadius: 4, fontWeight: 800,
+              background: hasOptions ? "rgba(16,185,129,0.12)" : "rgba(100,116,139,0.12)",
+              color: hasOptions ? "#10b981" : "#94a3b8",
+              border: `1px solid ${hasOptions ? "rgba(16,185,129,0.3)" : "rgba(100,116,139,0.25)"}`,
+            }}>
+              OPT: {hasOptions && data.options_source ? data.options_source.toUpperCase() : "NO LISTED OPTIONS"}
             </span>
             {data.options_bias && (
               <span style={{
@@ -89,14 +103,16 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
               </span>
             )}
           </div>
-          <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>Live Perpetual Futures Positioning & Black-Scholes Options Structure</div>
+          <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+            100% Real Exchange Feeds (Binance/OKX Perpetuals + Deribit/OKX Listed Options — zero synthetic fabrication)
+          </div>
         </div>
-        <button onClick={fetchData} style={{ background: "transparent", border: "none", color: "var(--text-muted)", cursor: "pointer", fontSize: "1rem" }}>
+        <button onClick={fetchData} style={{ background: "transparent", border: "none", color: "var(--text-muted)", cursor: "pointer", fontSize: "1rem" }} title="Refresh">
           🔄
         </button>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
         {/* Funding Rate */}
         <div style={{ padding: 16, borderRadius: 12, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.05)" }}>
           <div style={{ fontSize: "0.65rem", textTransform: "uppercase", color: "var(--text-muted)", marginBottom: 6, fontWeight: 700 }}>8h Funding Rate</div>
@@ -134,22 +150,23 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
           </div>
         </div>
 
-        {/* Open Interest & IV */}
+        {/* Open Interest & Basis (Real OI History) */}
         <div style={{ padding: 16, borderRadius: 12, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.05)" }}>
-          <div style={{ fontSize: "0.65rem", textTransform: "uppercase", color: "var(--text-muted)", marginBottom: 6, fontWeight: 700 }}>Open Interest & Basis</div>
+          <div style={{ fontSize: "0.65rem", textTransform: "uppercase", color: "var(--text-muted)", marginBottom: 6, fontWeight: 700 }}>Open Interest &amp; Basis</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Open Interest</span>
               <span style={{ fontSize: "0.75rem", fontWeight: 800, color: "#fff", fontFamily: "'JetBrains Mono', monospace" }}>
                 {data.open_interest_usd != null
                   ? (data.open_interest_usd >= 1e9 ? `$${(data.open_interest_usd / 1e9).toFixed(2)}B` : `$${(data.open_interest_usd / 1e6).toFixed(1)}M`)
-                  : data.oi_trend}
+                  : "N/A"}
               </span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Activity / OI Trend</span>
-              <span style={{ fontSize: "0.72rem", fontWeight: 800, color: data.oi_trend === "RISING" ? "#10b981" : data.oi_trend === "FALLING" ? "#ef4444" : "#94a3b8" }}>
+              <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Real OI Trend (5h)</span>
+              <span style={{ fontSize: "0.72rem", fontWeight: 800, color: data.oi_trend === "RISING" ? "#10b981" : data.oi_trend === "FALLING" ? "#ef4444" : "#94a3b8", fontFamily: "'JetBrains Mono', monospace" }}>
                 {data.oi_trend}
+                {data.oi_change_pct != null ? ` (${data.oi_change_pct > 0 ? "+" : ""}${data.oi_change_pct.toFixed(2)}%)` : ""}
               </span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -161,29 +178,45 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
           </div>
         </div>
 
-        {/* Options Structure (Max Pain, Put/Call, Skew, IV) */}
+        {/* Listed Options Structure (Real Deribit/OKX ONLY) */}
         <div style={{ padding: 16, borderRadius: 12, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.05)" }}>
-          <div style={{ fontSize: "0.65rem", textTransform: "uppercase", color: "var(--text-muted)", marginBottom: 6, fontWeight: 700 }}>Options Structure (30d)</div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Max Pain Strike</span>
-              <span style={{ fontSize: "0.75rem", fontWeight: 800, color: "#f59e0b", fontFamily: "'JetBrains Mono', monospace" }}>
-                ${data.max_pain?.toLocaleString("en", { maximumFractionDigits: data.spot_price < 1 ? 6 : 2 })}
-              </span>
-            </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Put/Call Ratio · Skew</span>
-              <span style={{ fontSize: "0.72rem", fontWeight: 800, color: "#fff", fontFamily: "'JetBrains Mono', monospace" }}>
-                {data.put_call_ratio?.toFixed(2)} · {data.skew_pct > 0 ? "+" : ""}{data.skew_pct?.toFixed(1)}%
-              </span>
-            </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Realized Vol (30d)</span>
-              <span style={{ fontSize: "0.75rem", fontWeight: 800, color: "#818cf8", fontFamily: "'JetBrains Mono', monospace" }}>
-                {data.iv_30d_pct != null ? `${data.iv_30d_pct.toFixed(1)}%` : "N/A"}
-              </span>
-            </div>
+          <div style={{ fontSize: "0.65rem", textTransform: "uppercase", color: "var(--text-muted)", marginBottom: 6, fontWeight: 700 }}>
+            {hasOptions ? `Live Options (${data.options_source?.toUpperCase()})` : "Options Market & Realized Vol"}
           </div>
+          {hasOptions ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>OI Max Pain Strike</span>
+                <span style={{ fontSize: "0.75rem", fontWeight: 800, color: "#f59e0b", fontFamily: "'JetBrains Mono', monospace" }}>
+                  {data.max_pain != null ? `$${data.max_pain.toLocaleString("en", { maximumFractionDigits: data.spot_price < 1 ? 6 : 2 })}` : "N/A"}
+                </span>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>Put/Call OI · IV Skew</span>
+                <span style={{ fontSize: "0.72rem", fontWeight: 800, color: "#fff", fontFamily: "'JetBrains Mono', monospace" }}>
+                  {data.put_call_ratio != null ? data.put_call_ratio.toFixed(2) : "N/A"} · {data.skew_pct != null ? `${data.skew_pct > 0 ? "+" : ""}${data.skew_pct.toFixed(1)}%` : "N/A"}
+                </span>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>ATM Mark IV / 30d RV</span>
+                <span style={{ fontSize: "0.75rem", fontWeight: 800, color: "#818cf8", fontFamily: "'JetBrains Mono', monospace" }}>
+                  {data.iv_30d_pct != null ? `${data.iv_30d_pct.toFixed(1)}%` : "N/A"} / {data.realized_vol_30d_pct != null ? `${data.realized_vol_30d_pct.toFixed(1)}%` : "N/A"}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ fontSize: "0.68rem", color: "#94a3b8", lineHeight: 1.5 }}>
+                Tidak ada kontrak opsi aktif (Deribit/OKX) untuk <strong>{data.symbol}</strong>. Max Pain &amp; PCR dinonaktifkan agar tidak menyesatkan.
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
+                <span style={{ fontSize: "0.72rem", color: "#cbd5e1" }}>30d Realized Vol (Spot)</span>
+                <span style={{ fontSize: "0.75rem", fontWeight: 800, color: "#818cf8", fontFamily: "'JetBrains Mono', monospace" }}>
+                  {data.realized_vol_30d_pct != null ? `${data.realized_vol_30d_pct.toFixed(1)}%` : "N/A"}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -196,10 +229,10 @@ export function OptionsPerpsPanel({ symbol, autoLoad = true }: { symbol: string;
           ))}
         </div>
       )}
-      
+
       {data.data_disclaimer && (
         <div style={{ marginTop: 16, padding: "10px 14px", borderRadius: 8, background: "rgba(100,116,139,0.08)", border: "1px solid rgba(100,116,139,0.3)", fontSize: "0.68rem", color: "#94a3b8", lineHeight: 1.5 }}>
-          ⚠️ {data.data_disclaimer}
+          ℹ️ {data.data_disclaimer}
         </div>
       )}
       <div style={{ marginTop: 16, padding: "10px 14px", borderRadius: 8, background: "rgba(245,158,11,0.05)", border: "1px solid rgba(245,158,11,0.2)", fontSize: "0.7rem", color: "#f59e0b", display: "flex", alignItems: "center", gap: 8 }}>

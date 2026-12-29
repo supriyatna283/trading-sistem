@@ -470,9 +470,15 @@ class ICTAlertEngine:
 
     @staticmethod
     def _current_session() -> str:
-        h = datetime.now(timezone.utc).hour
-        if  0 <= h <  7: return "ASIA"
-        if  7 <= h < 12: return "LONDON"
-        if 12 <= h < 17: return "NY_OPEN"
-        if 17 <= h < 20: return "NY_PM"
+        from app.utils.killzones import get_killzone_status
+        kz = get_killzone_status()
+        sess = kz.get("current_session", "DEAD_ZONE")
+        if sess in ("LONDON_OPEN", "LONDON"):
+            return "LONDON"
+        if sess in ("NY_OPEN", "NY_AM"):
+            return "NY_OPEN"
+        if sess == "NY_PM":
+            return "NY_PM"
+        if sess in ("ASIA", "PRE_LONDON"):
+            return "ASIA"
         return "DEAD"

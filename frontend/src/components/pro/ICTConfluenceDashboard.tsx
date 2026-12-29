@@ -87,6 +87,8 @@ interface FullAnalysisData {
   };
   trade_plan: {
     bias: string;
+    direction?: "BUY" | "SELL";
+    level_source?: "FVG" | "BREAKER" | "ORDER_BLOCK" | "ATR_FALLBACK" | string;
     entry: number;
     stop_loss: number;
     tp1: number;
@@ -218,9 +220,16 @@ function TradePlanCard({ plan, symbol, onWA, onLoadPosCalc }: { plan: NonNullabl
             </div>
           </div>
         </div>
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
           <Pill label={plan.bias} color={BIAS_COLOR[plan.bias] || accentColor} />
           <Pill label={plan.quality || "VALID"} color={qColor} size="xs" />
+          {plan.level_source && (
+            <Pill
+              label={plan.level_source === "ATR_FALLBACK" ? "⚠️ ATR FALLBACK" : `📍 ${plan.level_source}`}
+              color={plan.level_source === "ATR_FALLBACK" ? "#f59e0b" : "#38bdf8"}
+              size="xs"
+            />
+          )}
           <Pill label={`${plan.confidence}% conf.`} color={plan.confidence >= 60 ? "#10b981" : plan.confidence >= 40 ? "#f59e0b" : "#ef4444"} size="xs" />
         </div>
       </div>
@@ -276,6 +285,13 @@ function TradePlanCard({ plan, symbol, onWA, onLoadPosCalc }: { plan: NonNullabl
                 <span style={{ fontSize: "0.65rem", color: "#e2e8f0" }}>{plan.exit_strategy.tp3_action}</span>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Transparent warning if ATR fallback was triggered instead of structural FVG/OB */}
+        {plan.level_source === "ATR_FALLBACK" && (
+          <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 8, background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.3)", fontSize: "0.65rem", color: "#fbbf24", lineHeight: 1.5 }}>
+            ⚠️ <strong>ATR Fallback Active:</strong> FVG/OB terdekat terlalu jauh (&gt;6 ATR) atau tidak valid secara geometri, sehingga level Entry/SL/TP dihitung dari offset ATR (0.35×/0.85× ATR). Verifikasi struktur manual di chart sebelum eksekusi.
           </div>
         )}
 

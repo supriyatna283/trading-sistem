@@ -6,6 +6,9 @@ import { API_URL } from "@/lib/utils";
 interface WyckoffEvent {
   name: string;
   description: string;
+  bar_idx?: number;
+  price?: number;
+  phase?: string;
 }
 
 interface WyckoffData {
@@ -13,12 +16,18 @@ interface WyckoffData {
   timeframe: string;
   schematic: string;
   phase: string;
+  phase_confidence?: number;
   is_actionable: boolean;
   signal: string;
   events: WyckoffEvent[];
   description: string;
   range_high: number;
   range_low: number;
+  cause_bars?: number;
+  effect_projection?: number;
+  spring_detected?: boolean;
+  utad_detected?: boolean;
+  spring_price?: number | null;
 }
 
 export function WyckoffPanel({ symbol, timeframe, autoLoad = true }: { symbol: string; timeframe: string; autoLoad?: boolean }) {
@@ -92,7 +101,7 @@ export function WyckoffPanel({ symbol, timeframe, autoLoad = true }: { symbol: s
 
       {data.schematic !== "NONE" && (
         <>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 20 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 20 }}>
             <div style={{ padding: 12, borderRadius: 10, background: "rgba(16,185,129,0.05)", border: "1px dashed rgba(16,185,129,0.2)" }}>
               <div style={{ fontSize: "0.6rem", textTransform: "uppercase", color: "#10b981", marginBottom: 4, fontWeight: 700 }}>Range High</div>
               <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.9rem", color: "#fff", fontWeight: 800 }}>{data.range_high?.toLocaleString("en")}</div>
@@ -101,14 +110,40 @@ export function WyckoffPanel({ symbol, timeframe, autoLoad = true }: { symbol: s
               <div style={{ fontSize: "0.6rem", textTransform: "uppercase", color: "#ef4444", marginBottom: 4, fontWeight: 700 }}>Range Low</div>
               <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.9rem", color: "#fff", fontWeight: 800 }}>{data.range_low?.toLocaleString("en")}</div>
             </div>
+            {data.phase_confidence != null && (
+              <div style={{ padding: 12, borderRadius: 10, background: "rgba(99,102,241,0.06)", border: "1px solid rgba(99,102,241,0.2)" }}>
+                <div style={{ fontSize: "0.6rem", textTransform: "uppercase", color: "#818cf8", marginBottom: 4, fontWeight: 700 }}>Phase Confidence</div>
+                <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.9rem", color: "#fff", fontWeight: 800 }}>{data.phase_confidence}%</div>
+              </div>
+            )}
+            {data.effect_projection != null && data.effect_projection > 0 && (
+              <div style={{ padding: 12, borderRadius: 10, background: "rgba(245,158,11,0.06)", border: "1px solid rgba(245,158,11,0.2)" }}>
+                <div style={{ fontSize: "0.6rem", textTransform: "uppercase", color: "#f59e0b", marginBottom: 4, fontWeight: 700 }}>Cause→Effect ({data.cause_bars ?? 0} bars)</div>
+                <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.9rem", color: "#fbbf24", fontWeight: 800 }}>{data.effect_projection.toLocaleString("en", { maximumFractionDigits: 4 })}</div>
+              </div>
+            )}
           </div>
+
+          {(data.spring_detected || data.utad_detected) && (
+            <div style={{ marginBottom: 16, padding: "9px 14px", borderRadius: 8, background: data.spring_detected ? "rgba(16,185,129,0.12)" : "rgba(239,68,68,0.12)", border: `1px solid ${data.spring_detected ? "rgba(16,185,129,0.35)" : "rgba(239,68,68,0.35)"}`, color: data.spring_detected ? "#10b981" : "#f87171", fontSize: "0.74rem", fontWeight: 800 }}>
+              {data.spring_detected ? "🌱 SPRING DETECTED (Phase C)" : "⚡ UTAD DETECTED (Phase C)"}
+              {data.spring_price != null ? ` @ ${data.spring_price.toLocaleString("en", { maximumFractionDigits: 4 })}` : ""}
+            </div>
+          )}
 
           <div style={{ fontWeight: 800, fontSize: "0.85rem", marginBottom: 10 }}>Recent Events</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {(data.events || []).slice(-4).map((e, i) => (
-              <div key={i} style={{ display: "flex", gap: 12, alignItems: "center", padding: "8px 12px", background: "rgba(255,255,255,0.03)", borderRadius: 8 }}>
-                <span style={{ fontWeight: 800, color, fontSize: "0.75rem", width: 40 }}>{e.name}</span>
-                <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>{e.description}</span>
+            {(data.events || []).slice(-5).map((e, i) => (
+              <div key={i} style={{ display: "flex", gap: 12, alignItems: "center", justifyContent: "space-between", padding: "8px 12px", background: "rgba(255,255,255,0.03)", borderRadius: 8 }}>
+                <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                  <span style={{ fontWeight: 800, color, fontSize: "0.75rem", width: 40 }}>{e.name}</span>
+                  <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>{e.description}</span>
+                </div>
+                {e.price != null && (
+                  <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.68rem", color: "#e2e8f0", fontWeight: 700 }}>
+                    {e.price.toLocaleString("en", { maximumFractionDigits: 4 })}
+                  </span>
+                )}
               </div>
             ))}
           </div>

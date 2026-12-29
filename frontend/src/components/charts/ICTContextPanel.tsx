@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { NY_KILLZONES, getNYClock, getActiveNYKillzones } from "@/lib/killzones";
 
 interface FibData {
   levels: { label: string; price: number; isKey: boolean; isExtension: boolean; isGolden: boolean }[];
@@ -16,37 +17,15 @@ interface Props {
   adr?: number;
 }
 
-const KILL_ZONES = [
-  { name: "Asia",          start:  0, end:  3, color: "#f59e0b", emoji: "Asia" },
-  { name: "London",        start:  7, end: 10, color: "#60a5fa", emoji: "London" },
-  { name: "NY Open",       start: 12, end: 15, color: "#34d399", emoji: "NY Open" },
-  { name: "NY Power Hour", start: 15, end: 17, color: "#a78bfa", emoji: "NY PWR" },
-] as const;
-
 const DOW_BIAS = [
-  { day: 0, name: "Sun", bias: "--",       color: "rgba(255,255,255,0.3)", note: "Closed" },
-  { day: 1, name: "Mon", bias: "Reversal", color: "#f59e0b",               note: "SMC range set / turtle soup" },
-  { day: 2, name: "Tue", bias: "Trend",    color: "#34d399",               note: "Expansion day -- best entries" },
-  { day: 3, name: "Wed", bias: "Trend",    color: "#34d399",               note: "Continuation or mid-week reversal" },
-  { day: 4, name: "Thu", bias: "Reversal", color: "#f87171",               note: "London sets high/low, NY reverses" },
-  { day: 5, name: "Fri", bias: "Close",    color: "#a78bfa",               note: "Profit taking / position close" },
-  { day: 6, name: "Sat", bias: "--",       color: "rgba(255,255,255,0.3)", note: "Closed" },
+  { day: 0, name: "Sun", bias: "Weekend",  color: "#94a3b8", note: "24/7 Crypto — lower liquidity, watch CME gap open" },
+  { day: 1, name: "Mon", bias: "Range",    color: "#f59e0b", note: "Weekly range set / Monday high-low sweep" },
+  { day: 2, name: "Tue", bias: "Trend",    color: "#34d399", note: "Expansion day — best trend entries" },
+  { day: 3, name: "Wed", bias: "Trend",    color: "#34d399", note: "Continuation or mid-week reversal" },
+  { day: 4, name: "Thu", bias: "Reversal", color: "#f87171", note: "London sets high/low, NY reverses" },
+  { day: 5, name: "Fri", bias: "Close",    color: "#a78bfa", note: "Profit taking / weekly close rebalance" },
+  { day: 6, name: "Sat", bias: "Weekend",  color: "#94a3b8", note: "24/7 Crypto — lower liquidity, avoid over-leveraging" },
 ] as const;
-
-function getNowUTC() {
-  const now = new Date();
-  return {
-    utcHour: now.getUTCHours(),
-    utcDay:  now.getUTCDay(),
-    utcTimeStr: now.toUTCString().slice(17, 22) + " UTC",
-  };
-}
-
-function getKillZoneStatus(utcHour: number) {
-  const active = KILL_ZONES.filter(kz => utcHour >= kz.start && utcHour < kz.end);
-  const next   = KILL_ZONES.find(kz => kz.start > utcHour) ?? KILL_ZONES[0];
-  return { active, next };
-}
 
 function getPremiumDiscount(currentPrice: number, fibData: FibData) {
   const range = fibData.swingHigh - fibData.swingLow;
@@ -72,13 +51,14 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData, adr }: Props) {
-  const [{ utcHour, utcDay, utcTimeStr }, setNowUTC] = useState(getNowUTC);
+  const [clock, setClock] = useState(() => getNYClock());
   useEffect(() => {
-    const id = setInterval(() => setNowUTC(getNowUTC()), 30_000);
+    const id = setInterval(() => setClock(getNYClock()), 30_000);
     return () => clearInterval(id);
   }, []);
-  const { active: activeKZs, next: nextKZ } = useMemo(() => getKillZoneStatus(utcHour), [utcHour]);
-  const dowInfo = DOW_BIAS[utcDay];
+
+  const { active: activeKZs, next: nextKZ } = useMemo(() => getActiveNYKillzones(clock.nyHour), [clock.nyHour]);
+  const dowInfo = DOW_BIAS[clock.nyDay];
 
   const pd = useMemo(() => {
     if (!currentPrice || !fibData) return null;
@@ -97,15 +77,15 @@ export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData
         <span style={{ fontWeight: 800, color: "var(--text-primary)", fontSize: "0.78rem" }}>
           ICT Context
         </span>
-        <span style={{ color: "var(--text-muted)", fontSize: "0.62rem", fontFamily: "'JetBrains Mono', monospace" }}>
-          {utcTimeStr}
+        <span style={{ color: "#f59e0b", fontSize: "0.62rem", fontFamily: "'JetBrains Mono', monospace", fontWeight: 700 }}>
+          {clock.nyTimeStr}
         </span>
       </div>
 
-      <Section title="Kill Zones">
+      <Section title={`Kill Zones (${clock.tzAbbr} Auto-DST)`}>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          {KILL_ZONES.map(kz => {
-            const isActive = utcHour >= kz.start && utcHour < kz.end;
+          {NY_KILLZONES.map(kz => {
+            const isActive = clock.nyHour >= kz.nyStart && clock.nyHour < kz.nyEnd;
             return (
               <div key={kz.name} style={{
                 display: "flex", alignItems: "center", justifyContent: "space-between",
@@ -115,7 +95,7 @@ export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData
               }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
                   <span style={{ color: isActive ? kz.color : "var(--text-muted)", fontWeight: isActive ? 800 : 400 }}>
-                    {kz.name}
+                    {kz.label}
                   </span>
                   {isActive && (
                     <span style={{
@@ -125,17 +105,15 @@ export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData
                     }}>LIVE</span>
                   )}
                 </div>
-                <span style={{ color: "var(--text-muted)", fontSize: "0.6rem", fontFamily: "'JetBrains Mono', monospace" }}>
-                  {String(kz.start).padStart(2,"0")}-{String(kz.end).padStart(2,"0")} UTC
+                <span style={{ color: "var(--text-muted)", fontSize: "0.58rem", fontFamily: "'JetBrains Mono', monospace" }}>
+                  {String(kz.nyStart).padStart(2, "0")}-{String(kz.nyEnd).padStart(2, "0")} {clock.tzAbbr}
                 </span>
               </div>
             );
           })}
-          {activeKZs.length === 0 && (
+          {activeKZs.length === 0 && nextKZ && (
             <div style={{ color: "var(--text-muted)", fontSize: "0.63rem", textAlign: "center", marginTop: 2 }}>
-              {nextKZ
-                ? <>Next: <span style={{ color: nextKZ.color }}>{nextKZ.name}</span> @ {String(nextKZ.start).padStart(2,"0")}:00 UTC</>
-                : "No more Kill Zones today"}
+              Next: <span style={{ color: nextKZ.color }}>{nextKZ.label}</span> @ {String(nextKZ.nyStart).padStart(2, "0")}:00 {clock.tzAbbr}
             </div>
           )}
         </div>
@@ -146,9 +124,9 @@ export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span style={{
-                color: pd.color, fontWeight: 800, fontSize: "0.77rem",
+                color: pd.color, fontWeight: 800, fontSize: "0.75rem",
                 background: `${pd.color}15`, border: `1px solid ${pd.color}40`,
-                borderRadius: 6, padding: "2px 10px",
+                borderRadius: 6, padding: "2px 9px",
               }}>
                 {pd.zone === "Premium" ? "Premium - Short Bias"
                   : pd.zone === "Discount" ? "Discount - Long Bias"
@@ -192,19 +170,19 @@ export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData
           </div>
           <div style={{ color: "var(--text-muted)", fontSize: "0.62rem" }}>{dowInfo.note}</div>
           <div style={{ display: "flex", gap: 3, marginTop: 3 }}>
-            {DOW_BIAS.slice(1, 6).map(d => (
+            {DOW_BIAS.map(d => (
               <div key={d.day} style={{
                 flex: 1, height: 4, borderRadius: 2,
-                background: d.day === utcDay ? d.color : "rgba(255,255,255,0.08)",
+                background: d.day === clock.nyDay ? d.color : "rgba(255,255,255,0.08)",
               }} />
             ))}
           </div>
           <div style={{ display: "flex", gap: 3 }}>
-            {["M","T","W","T","F"].map((d, i) => (
+            {["S","M","T","W","T","F","S"].map((d, i) => (
               <span key={i} style={{
                 flex: 1, textAlign: "center" as const, fontSize: "0.55rem",
-                color: (i + 1) === utcDay ? "var(--text-primary)" : "var(--text-muted)",
-                fontWeight: (i + 1) === utcDay ? 800 : 400,
+                color: i === clock.nyDay ? "var(--text-primary)" : "var(--text-muted)",
+                fontWeight: i === clock.nyDay ? 800 : 400,
               }}>{d}</span>
             ))}
           </div>
@@ -212,7 +190,7 @@ export default function ICTContextPanel({ symbol: _symbol, currentPrice, fibData
       </Section>
 
       {adr !== undefined && adr > 0 && (
-        <Section title="ADR Consumed">
+        <Section title="ADR Consumed (14D)">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <div style={{ flex: 1, height: 6, borderRadius: 3, overflow: "hidden", background: "rgba(255,255,255,0.06)" }}>
               <div style={{

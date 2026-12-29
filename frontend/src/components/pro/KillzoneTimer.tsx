@@ -2,22 +2,26 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { API_URL } from "@/lib/utils";
+import { getNYClock } from "@/lib/killzones";
 
 interface KillzoneData {
   current_session: string;
-  current_kz: { name: string; start: number; end: number; color: string; desc: string } | null;
-  next_kz: { name: string; start: number; end: number; color: string; desc: string } | null;
+  current_kz: { name: string; start: number; end: number; ny_start?: number; ny_end?: number; color: string; desc: string } | null;
+  next_kz: { name: string; start: number; end: number; ny_start?: number; ny_end?: number; color: string; desc: string } | null;
   time_to_next: string;
   mins_to_next: number;
   is_high_volume_kz: boolean;
   is_killzone_active: boolean;
   utc_time: string;
+  ny_time?: string;
+  ny_tz?: string;
   trade_advice: string;
   all_sessions: Array<{ name: string; start: number; end: number; color: string; desc: string }>;
 }
 
 const SESSION_ICONS: Record<string, string> = {
   ASIA:         "🌏",
+  PRE_LONDON:   "🌘",
   LONDON_OPEN:  "🇬🇧",
   LONDON:       "🏙️",
   NY_OPEN:      "🗽",
@@ -56,6 +60,7 @@ function SessionBar({ sessions, currentSession }: { sessions: KillzoneData["all_
 export function KillzoneTimer({ compact = false }: { compact?: boolean }) {
   const [data, setData]       = useState<KillzoneData | null>(null);
   const [displayTime, setDisplayTime] = useState("");
+  const [nyTime, setNyTime] = useState("");
   const [localTime, setLocalTime] = useState("");
 
   const fetchKZ = useCallback(async () => {
@@ -71,13 +76,13 @@ export function KillzoneTimer({ compact = false }: { compact?: boolean }) {
     return () => clearInterval(interval);
   }, [fetchKZ]);
 
-  // Real-time UTC & Local clock
+  // Real-time NY (auto-DST), UTC & Local clock
   useEffect(() => {
     const tick = () => {
       const now = new Date();
-      setDisplayTime(
-        now.toUTCString().split(" ")[4] + " UTC"
-      );
+      const ny = getNYClock(now);
+      setNyTime(ny.nyTimeStr);
+      setDisplayTime(now.toUTCString().split(" ")[4] + " UTC");
       setLocalTime(
         new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' }).format(now)
       );
@@ -172,12 +177,15 @@ export function KillzoneTimer({ compact = false }: { compact?: boolean }) {
           </div>
         </div>
 
-        {/* Clocks */}
+        {/* Clocks (NY DST-Aware primary + UTC + Local) */}
         <div style={{ textAlign: "right" }}>
-          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "1rem", fontWeight: 700, color: "#3b82f6", letterSpacing: "0.05em" }}>
+          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "1rem", fontWeight: 800, color: "#f59e0b", letterSpacing: "0.04em" }}>
+            {nyTime || data.ny_time || displayTime}
+          </div>
+          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.72rem", fontWeight: 600, color: "#3b82f6", letterSpacing: "0.04em", marginTop: 2 }}>
             {displayTime}
           </div>
-          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.75rem", fontWeight: 600, color: "#10b981", letterSpacing: "0.05em", marginTop: 2 }}>
+          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.68rem", fontWeight: 600, color: "#10b981", letterSpacing: "0.04em", marginTop: 1 }}>
             {localTime}
           </div>
           <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", marginTop: 4 }}>

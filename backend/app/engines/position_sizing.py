@@ -93,6 +93,20 @@ class PositionSizingEngine:
         """Calculate position size with full risk analysis."""
         warnings = []
 
+        # Validate direction & stop loss placement
+        dir_norm = (direction or "BUY").upper()
+        if dir_norm in ("LONG", "STRONG_BUY"):
+            dir_norm = "BUY"
+        elif dir_norm in ("SHORT", "STRONG_SELL"):
+            dir_norm = "SELL"
+
+        if entry == stop_loss:
+            raise ValueError("Stop Loss tidak boleh sama dengan Entry Price.")
+        if dir_norm == "BUY" and stop_loss >= entry:
+            raise ValueError(f"Untuk posisi BUY/LONG, Stop Loss ({stop_loss}) harus di bawah Entry ({entry}).")
+        if dir_norm == "SELL" and stop_loss <= entry:
+            raise ValueError(f"Untuk posisi SELL/SHORT, Stop Loss ({stop_loss}) harus di atas Entry ({entry}).")
+
         # Clamp inputs
         risk_pct = max(0.1, min(risk_pct, 10.0))
         win_rate = max(0.01, min(win_rate, 0.99))
@@ -138,9 +152,17 @@ class PositionSizingEngine:
         tp2 = tps[1] if len(tps) > 1 else None
         tp3 = tps[2] if len(tps) > 2 else None
 
-        rr1 = self._calc_rr(entry, stop_loss, tp1) if tp1 else None
-        rr2 = self._calc_rr(entry, stop_loss, tp2) if tp2 else None
-        rr3 = self._calc_rr(entry, stop_loss, tp3) if tp3 else None
+        for idx, tp in enumerate((tp1, tp2, tp3), start=1):
+            if tp is None:
+                continue
+            if dir_norm == "BUY" and tp <= entry:
+                raise ValueError(f"Untuk posisi BUY/LONG, TP{idx} ({tp}) harus di atas Entry ({entry}).")
+            if dir_norm == "SELL" and tp >= entry:
+                raise ValueError(f"Untuk posisi SELL/SHORT, TP{idx} ({tp}) harus di bawah Entry ({entry}).")
+
+        rr1 = self._calc_rr(entry, stop_loss, tp1, dir_norm) if tp1 else None
+        rr2 = self._calc_rr(entry, stop_loss, tp2, dir_norm) if tp2 else None
+        rr3 = self._calc_rr(entry, stop_loss, tp3, dir_norm) if tp3 else None
 
         # ── Margin required (collateral) ────────────────────────────────
         # Leverage does NOT change the fixed-risk position size; it only
@@ -240,12 +262,11 @@ class PositionSizingEngine:
         except Exception:
             return 999
 
-    def _calc_rr(self, entry: float, sl: float, tp: float) -> float:
-        """Risk:Reward ratio — both sides are absolute distances, so direction
-        is irrelevant."""
-        risk   = abs(entry - sl)
-        reward = abs(tp - entry)
-        return round(reward / risk, 2) if risk > 0 else 0.0
+    def _calc_rr(self, entry: float, sl: float, tp: float, direction: str = "BUY") -> float:
+        """Directional Risk:Reward ratio (negative/0 if TP on wrong side)."""
+        risk = (entry - sl) if direction == "BUY" else (sl - entry)
+        reward = (tp - entry) if direction == "BUY" else (entry - tp)
+        return round(reward / risk, 2) if risk > 0 and reward > 0 else 0.0
 
     def _grade_size(
         self, risk_pct: float, kelly_pct: float, ror_pct: float,

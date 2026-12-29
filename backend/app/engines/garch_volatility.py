@@ -110,13 +110,16 @@ class GARCHVolatilityEngine:
             long_run_var = np.var(returns)
         long_run_vol = float(np.sqrt(long_run_var)) * 100
 
-        # Forecasts (mean-reverting GARCH variance)
-        forecast_1d  = self._forecast(current_sigma2, omega, alpha, beta, 1)
-        forecast_5d  = self._forecast(current_sigma2, omega, alpha, beta, 5)
-        forecast_10d = self._forecast(current_sigma2, omega, alpha, beta, 10)
+        # Forecasts (mean-reverting GARCH variance) — returned as decimals, convert to % consistently
+        forecast_1d_dec  = self._forecast(current_sigma2, omega, alpha, beta, 1)
+        forecast_5d_dec  = self._forecast(current_sigma2, omega, alpha, beta, 5)
+        forecast_10d_dec = self._forecast(current_sigma2, omega, alpha, beta, 10)
+        forecast_1d_pct  = forecast_1d_dec * 100
+        forecast_5d_pct  = forecast_5d_dec * 100
+        forecast_10d_pct = forecast_10d_dec * 100
 
-        # Annualize
-        annual_vol = current_vol_daily * np.sqrt(252)
+        # Annualize (crypto trades 24/7 = 365 days/year)
+        annual_vol = current_vol_daily * np.sqrt(365)
 
         # Historical volatility percentile
         historical_vols = [float(np.sqrt(v)) * 100 for v in sigma2_series]
@@ -125,20 +128,20 @@ class GARCHVolatilityEngine:
         # Regime
         regime = self._classify_regime(vol_pct)
 
-        # Trading implications
+        # Trading implications (1-sigma move per bar in requested timeframe)
         daily_move = current_vol_daily
-        weekly_move = current_vol_daily * np.sqrt(5)
+        weekly_move = current_vol_daily * np.sqrt(7)
         atr_equiv = (current_vol_daily / 100) * current_price
 
-        # Options: simplified Black-Scholes move estimate
-        implied_1w = (current_vol_daily / 100) * np.sqrt(5) * current_price / current_price * 100
-        implied_1m = (current_vol_daily / 100) * np.sqrt(21) * current_price / current_price * 100
+        # Options: simplified Black-Scholes move estimate (7d / 30d for 24/7 crypto)
+        implied_1w = current_vol_daily * np.sqrt(7)
+        implied_1m = current_vol_daily * np.sqrt(30)
 
-        # Signal
-        if forecast_1d > current_vol_daily * 1.1:
+        # Signal — compare % against % (fixes decimal vs % unit bug)
+        if forecast_1d_pct > current_vol_daily * 1.05:
             signal = "VOLATILITY_EXPANDING"
             advice = "⚠️ Vol expanding — widen stops, reduce position size"
-        elif forecast_1d < current_vol_daily * 0.9:
+        elif forecast_1d_pct < current_vol_daily * 0.95:
             signal = "VOLATILITY_CONTRACTING"
             advice = "📉 Vol contracting — tighten stops, breakout imminent"
         else:
@@ -152,9 +155,9 @@ class GARCHVolatilityEngine:
             current_vol_daily=round(current_vol_daily, 4),
             current_vol_annual=round(annual_vol, 2),
             long_run_vol=round(long_run_vol, 4),
-            forecast_1d=round(forecast_1d * 100, 4),
-            forecast_5d=round(forecast_5d * 100, 4),
-            forecast_10d=round(forecast_10d * 100, 4),
+            forecast_1d=round(forecast_1d_pct, 4),
+            forecast_5d=round(forecast_5d_pct, 4),
+            forecast_10d=round(forecast_10d_pct, 4),
             vol_regime=regime,
             vol_regime_color=self._regime_color(regime),
             vol_percentile=round(vol_pct, 1),

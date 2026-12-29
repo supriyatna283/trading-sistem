@@ -73,14 +73,13 @@ export function LiquiditySweepPanel({
     } catch { /* ignore */ } finally { setLoading(false); }
   }, [sym, tf]);
 
-  // Sync props → local state + auto-fetch when props change
+  // Sync props → local state + single auto-fetch (no duplicate mount request)
   useEffect(() => {
     setSym(symbol);
     setTf(timeframe);
     if (autoLoad) fetch(symbol, timeframe);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, timeframe, autoLoad]);
-
-  useEffect(() => { if (autoLoad) fetch(); }, []);  // initial load
 
 
   const latest = data?.latest_sweep;
@@ -198,6 +197,7 @@ export function LiquiditySweepPanel({
                   { label: "Displacement",  value: latest.has_displacement ? `${latest.displacement_strength}x ATR ✓` : "Not confirmed" },
                   { label: "Quality Score", value: `${latest.quality_score}/100` },
                   { label: "Direction",     value: latest.direction_after },
+                  { label: "Sweep Time",    value: latest.sweep_time ? new Date(latest.sweep_time).toLocaleString("id-ID", { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "Recent" },
                 ].map(f => (
                   <div key={f.label} style={{ background: "var(--bg-secondary)", borderRadius: 8, padding: "8px 10px" }}>
                     <div style={{ fontSize: "0.55rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 2 }}>{f.label}</div>

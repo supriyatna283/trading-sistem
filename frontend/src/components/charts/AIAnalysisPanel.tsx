@@ -523,132 +523,143 @@ export default function AIAnalysisPanel({ symbol, timeframe, isOpen, onClose, on
   const [keyStatusMsg, setKeyStatusMsg] = useState<string>("");
   const dsKeyRef = useRef<string>("");
 
-  const esRef = useRef<EventSource | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const answerRef = useRef<HTMLDivElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
-  // FIX: ref untuk track status stream terkini tanpa closure stale
   const streamDoneRef = useRef<boolean>(false);
 
   const cancelStream = useCallback(() => {
-    if (esRef.current) { esRef.current.close(); esRef.current = null; }
+    if (abortRef.current) { abortRef.current.abort(); abortRef.current = null; }
   }, []);
 
   const startAnalysis = useCallback((sym: string, tf: string, force: boolean = false) => {
     cancelStream();
-    streamDoneRef.current = false;  // reset untuk stream baru
+    streamDoneRef.current = false;
     setStatus("computing");
     setAnswer(""); setError(""); setSetup(null); setContext(null);
     onSetupChangeRef.current?.(null);
     setReasoning(""); setAnalysisNewContent(false);
     setChatHistory([]); setChatInput(""); setIsChatting(false);
 
-    let retryCount = 0;
-    
-    const connect = () => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    // Stream SSE via fetch + X-DeepSeek-Key header (NEVER exposes API key in URL query params!)
+    const runStream = async () => {
       const savedKey = dsKeyRef.current || (typeof window !== "undefined" ? localStorage.getItem("deepseek_api_key") || "" : "");
-      const keyParam = savedKey ? `&api_key=${encodeURIComponent(savedKey)}` : "";
-      const url = `${API_URL}/api/v1/ai/analyze?symbol=${sym}&timeframe=${tf}${force ? '&force=true' : ''}${keyParam}`;
-      const es = new EventSource(url);
-      esRef.current = es;
+      const headers: Record<string, string> = { Accept: "text/event-stream" };
+      if (savedKey) headers["X-DeepSeek-Key"] = savedKey;
+      const url = `${API_URL}/api/v1/ai/analyze?symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}${force ? "&force=true" : ""}`;
 
-      es.addEventListener("status", (e) => {
-        const s = (e as any).data;
-        if (s === "computing_indicators") setStatus("computing");
-        else if (s === "ai_thinking") setStatus("thinking");
-        else if (s === "cache_hit") setStatus("cached");
-      });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (controller.signal.aborted) return;
+        try {
+          const resp = await fetch(url, { headers, signal: controller.signal });
+          if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
 
-      es.addEventListener("context", (e) => {
-        try { setContext(JSON.parse((e as any).data.replace(/\\n/g, "\n"))); } catch (_) { }
-      });
-      es.addEventListener("setup_data", (e) => {
-        try { 
-          const data = JSON.parse((e as any).data.replace(/\\n/g, "\n"));
-          setSetup(data);
-          if (
-            !data.is_sample_data &&
-            (data.signal === "BUY" || data.signal === "SELL") &&
-            typeof data.entry_low === "number" &&
-            typeof data.stop_loss === "number"
-          ) {
-            onSetupChangeRef.current?.({
-              direction: data.signal,
-              entry_low: data.entry_low,
-              entry_high: typeof data.entry_high === "number" ? data.entry_high : data.entry_low,
-              stop_loss: data.stop_loss,
-              take_profit_1: typeof data.tp1 === "number" ? data.tp1 : undefined,
-              take_profit_2: typeof data.tp2 === "number" ? data.tp2 : undefined,
-              take_profit_3: typeof data.tp3 === "number" ? data.tp3 : undefined,
-            });
-          } else {
-            onSetupChangeRef.current?.(null);
-          }
-          if (alertEnabledRef.current && (data.signal_grade === "A+" || data.signal_grade === "A")) {
-            if (Notification.permission === "granted") {
-              new Notification(`AI Signal: ${data.symbol} - Grade ${data.signal_grade}`, {
-                body: `${data.signal} | Score: ${data.confluence_pct}%\nEntry: ${fmt(data.entry_low)} - ${fmt(data.entry_high)}\nSL: ${fmt(data.stop_loss)}`,
-              });
+          const reader = resp.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+
+          const dispatchEvent = (evtType: string, rawData: string) => {
+            const unescaped = rawData.replace(/\\n/g, "\n");
+            if (evtType === "status") {
+              if (rawData === "computing_indicators") setStatus("computing");
+              else if (rawData === "ai_thinking") setStatus("thinking");
+              else if (rawData === "cache_hit") setStatus("cached");
+            } else if (evtType === "context") {
+              try { setContext(JSON.parse(unescaped)); } catch {}
+            } else if (evtType === "setup_data") {
+              try {
+                const data = JSON.parse(unescaped);
+                setSetup(data);
+                if (
+                  !data.is_sample_data &&
+                  (data.signal === "BUY" || data.signal === "SELL") &&
+                  typeof data.entry_low === "number" &&
+                  typeof data.stop_loss === "number"
+                ) {
+                  onSetupChangeRef.current?.({
+                    direction: data.signal,
+                    entry_low: data.entry_low,
+                    entry_high: typeof data.entry_high === "number" ? data.entry_high : data.entry_low,
+                    stop_loss: data.stop_loss,
+                    take_profit_1: typeof data.tp1 === "number" ? data.tp1 : undefined,
+                    take_profit_2: typeof data.tp2 === "number" ? data.tp2 : undefined,
+                    take_profit_3: typeof data.tp3 === "number" ? data.tp3 : undefined,
+                  });
+                } else {
+                  onSetupChangeRef.current?.(null);
+                }
+                if (alertEnabledRef.current && (data.signal_grade === "A+" || data.signal_grade === "A")) {
+                  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+                    new Notification(`AI Signal: ${data.symbol} - Grade ${data.signal_grade}`, {
+                      body: `${data.signal} | Score: ${data.confluence_pct}%\nEntry: ${fmt(data.entry_low)} - ${fmt(data.entry_high)}\nSL: ${fmt(data.stop_loss)}`,
+                    });
+                  }
+                }
+              } catch {}
+            } else if (evtType === "analyzed_at") {
+              try {
+                const d = JSON.parse(unescaped);
+                if (d.ts) setContext((prev: any) => ({ ...prev, analyzed_at: d.ts }));
+              } catch {}
+            } else if (evtType === "reasoning") {
+              setReasoning(prev => prev + unescaped);
+            } else if (evtType === "token") {
+              setStatus("streaming");
+              setAnswer(prev => prev + unescaped);
+            } else if (evtType === "done") {
+              streamDoneRef.current = true;
+              setStatus("done");
+              setAnalysisNewContent(true);
+            } else if (evtType === "error") {
+              if (unescaped.includes("DEEPSEEK_KEY_MISSING")) {
+                setDsKeyConfigured(false);
+                setShowKeyModal(true);
+                setError(unescaped.replace("DEEPSEEK_KEY_MISSING: ", ""));
+              } else {
+                setError(unescaped || "Connection error");
+              }
+              setStatus("error");
+            }
+          };
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            const blocks = buf.split("\n\n");
+            buf = blocks.pop() || "";
+            for (const block of blocks) {
+              let evtType = "message";
+              let dataStr = "";
+              for (const line of block.split("\n")) {
+                if (line.startsWith("event:")) evtType = line.slice(6).trim();
+                else if (line.startsWith("data:")) dataStr += (dataStr ? "\n" : "") + line.slice(5).trimStart();
+              }
+              if (dataStr) dispatchEvent(evtType, dataStr);
             }
           }
-        } catch (_) { }
-      });
-      es.addEventListener("analyzed_at", (e) => {
-        try { 
-          const data = JSON.parse((e as any).data.replace(/\\n/g, "\n"));
-          if (data.ts) {
-            setContext((prev: any) => ({ ...prev, analyzed_at: data.ts }));
+          if (!streamDoneRef.current && !controller.signal.aborted) {
+            streamDoneRef.current = true;
+            setStatus("done");
           }
-        } catch (_) { }
-      });
-      es.addEventListener("reasoning", (e) => {
-        setReasoning(prev => prev + (e as any).data.replace(/\\n/g, "\n"));
-      });
-      es.addEventListener("token", (e) => {
-        setStatus("streaming");
-        setAnswer(prev => prev + (e as any).data.replace(/\\n/g, "\n"));
-      });
-      es.addEventListener("done", () => {
-        streamDoneRef.current = true;  // FIX: set via ref, tidak lewat closure
-        setStatus("done");
-        setAnalysisNewContent(true);
-        es.close(); esRef.current = null;
-        retryCount = 0;
-      });
-      es.addEventListener("error", (e: any) => {
-        // FIX: cek isDone via ref (bukan stale closure `status`)
-        if (streamDoneRef.current) {
-          // Stream sudah selesai, error ini adalah disconnect normal SSE — abaikan
-          es.close(); esRef.current = null;
           return;
-        }
-
-        if (retryCount < 3) {
-          retryCount++;
-          console.warn(`[AI] SSE Error. Retrying connection (${retryCount}/3)...`);
-          es.close();
-          setTimeout(connect, 1000 * retryCount);
-          return;
-        }
-        
-        if (e.data) {
-          const msg = (e.data || "").replace(/\\n/g, "\n");
-          if (msg.includes("DEEPSEEK_KEY_MISSING")) {
-            setDsKeyConfigured(false);
-            setShowKeyModal(true);
-            setError(msg.replace("DEEPSEEK_KEY_MISSING: ", ""));
-          } else {
-            setError(msg || "Connection error");
+        } catch (err: any) {
+          if (controller.signal.aborted) return;
+          if (attempt < 2) {
+            await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+            continue;
           }
-        } else {
-          setError("Stream disconnected");
+          setError(err?.message || "Stream disconnected");
+          setStatus("error");
         }
-        setStatus("error");
-        es.close(); esRef.current = null;
-      });
+      }
     };
-    
-    connect();
+
+    runStream();
   }, [cancelStream]);
 
   const submitChat = useCallback(async (overrideQuestion?: string) => {

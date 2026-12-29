@@ -1,4 +1,4 @@
-﻿"""
+"""
 Live Alert Scanner (DB-Free Edition)
 =====================================
 Fast polling loop (every 5 minutes) that checks setups from an
@@ -135,15 +135,186 @@ async def _fetch_prices(symbols: List[str]) -> Dict[str, float]:
     return prices
 
 
-# ── Session Helper ────────────────────────────────────────────────────────────
+# ── Session Helper (DST-aware America/New_York) ───────────────────────────────
+from app.utils.killzones import get_killzone_status as _kz_status
+from app.services.alert_store import list_alert_configs, list_price_alerts, mark_price_alert_triggered
+
+_last_announced_kz_session: Optional[str] = None
+
 
 def _current_session() -> str:
-    hour = datetime.now(timezone.utc).hour
-    if  0 <= hour <  7: return "ASIA"
-    if  7 <= hour < 12: return "LONDON"
-    if 12 <= hour < 17: return "NY_OPEN"
-    if 17 <= hour < 20: return "NY_PM"
+    sess = _kz_status().get("current_session", "DEAD_ZONE")
+    if sess in ("LONDON_OPEN", "LONDON"):
+        return "LONDON"
+    if sess in ("NY_OPEN", "NY_AM"):
+        return "NY_OPEN"
+    if sess == "NY_PM":
+        return "NY_PM"
+    if sess in ("ASIA", "PRE_LONDON"):
+        return "ASIA"
     return "DEAD"
+
+
+async def _evaluate_independent_alerts(prices: Dict[str, float]) -> tuple[int, List[dict]]:
+    """
+    Independently evaluate:
+      1. Price Level Alerts (ABOVE / BELOW)
+      2. Killzone Session Start notifications
+      3. Fresh FVG Hit & Confirmed Liquidity Sweep triggers per user config
+    """
+    global _last_announced_kz_session
+    from app.routers.alerts import _alert_engine, _wa_service
+    from app.engines.alert_engine import AlertType
+    from app.services.whatsapp_service import WAMessage
+    from app.engines.market_data import MarketDataEngine
+    from app.engines.fvg_breaker import FVGBreakerEngine
+    from app.engines.liquidity_sweep import LiquiditySweepEngine
+
+    fired = 0
+    logs: List[dict] = []
+    configs = list_alert_configs()
+
+    # 1. Price Level Alerts
+    active_price_alerts = list_price_alerts(active_only=True)
+    if active_price_alerts:
+        needed_syms = list({a["symbol"] for a in active_price_alerts if a["symbol"] not in prices})
+        if needed_syms:
+            prices.update(await _fetch_prices(needed_syms))
+        for pa in active_price_alerts:
+            px = prices.get(pa["symbol"])
+            if px is None:
+                continue
+            hit = (pa["condition"] == "ABOVE" and px >= pa["target_price"]) or (
+                pa["condition"] == "BELOW" and px <= pa["target_price"]
+            )
+            if hit:
+                arrow = "📈" if pa["condition"] == "ABOVE" else "📉"
+                msg = (
+                    f"{arrow} *PRICE ALERT TRIGGERED — {pa['symbol']}*\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🎯 Target: *{pa['condition']} {pa['target_price']}*\n"
+                    f"💰 Live Price: *{px}*\n"
+                    + (f"📝 Note: {pa['note']}\n" if pa.get("note") else "")
+                    + "_TradingSistem · Price Alert_"
+                )
+                res = await _wa_service.send(WAMessage(to=pa["phone"], text=msg))
+                mark_price_alert_triggered(pa["id"])
+                if res.get("ok"):
+                    fired += 1
+                logs.append({"type": "PRICE_ALERT", "symbol": pa["symbol"], "price": px, "target": pa["target_price"], "ok": res.get("ok")})
+
+    # 2. Killzone Start Alert
+    kz = _kz_status()
+    curr_kz = kz.get("current_session")
+    if kz.get("is_killzone_active") and curr_kz and curr_kz != _last_announced_kz_session:
+        _last_announced_kz_session = curr_kz
+        for phone, cfg in configs.items():
+            if not cfg.enabled or not cfg.killzone_start:
+                continue
+            alert = _alert_engine.generate_alert(
+                AlertType.KILLZONE_START,
+                cfg.symbols[0] if cfg.symbols else "BTCUSDT",
+                cfg,
+                {"score": 100, "grade": "A+", "top_pairs": cfg.symbols[:5]},
+            )
+            if alert:
+                res = await _wa_service.send(WAMessage(to=phone, text=alert.message))
+                if res.get("ok"):
+                    fired += 1
+                logs.append({"type": "KILLZONE_START", "session": curr_kz, "phone": phone, "ok": res.get("ok")})
+
+    # 3. Independent FVG Hit & Liquidity Sweep checks on watched symbols
+    watched_fvg_syms: set[str] = set()
+    watched_sweep_syms: set[str] = set()
+    for cfg in configs.values():
+        if not cfg.enabled:
+            continue
+        if cfg.only_killzone and not kz.get("is_killzone_active"):
+            continue
+        if cfg.fvg_hit:
+            watched_fvg_syms.update(cfg.symbols or [])
+        if cfg.sweep_confirmed:
+            watched_sweep_syms.update(cfg.symbols or [])
+
+    all_ind_syms = list(watched_fvg_syms | watched_sweep_syms)[:6]
+    if all_ind_syms:
+        data_eng = MarketDataEngine()
+        fvg_eng = FVGBreakerEngine()
+        sw_eng = LiquiditySweepEngine()
+        for sym in all_ind_syms:
+            try:
+                df_raw = await data_eng.get_candles(sym, "1h", limit=100)
+                if df_raw is None or df_raw.empty or df_raw.attrs.get("is_synthetic"):
+                    continue
+                df = MarketDataEngine.drop_unclosed(df_raw, "1h")
+                live_px = prices.get(sym) or float(df["close"].iloc[-1])
+
+                if sym in watched_fvg_syms:
+                    fvg_res = fvg_eng.analyze(df)
+                    for f in (fvg_res.bullish_fvgs + fvg_res.bearish_fvgs):
+                        if f.status == "FRESH" and f.gap_low <= live_px <= f.gap_high:
+                            for phone, cfg in configs.items():
+                                if not cfg.enabled or not cfg.fvg_hit or (cfg.symbols and sym not in cfg.symbols):
+                                    continue
+                                ez = f.entry_zone
+                                alert = _alert_engine.generate_alert(
+                                    AlertType.FVG_HIT,
+                                    sym,
+                                    cfg,
+                                    {
+                                        "score": max(cfg.min_score, f.strength),
+                                        "grade": "A+" if f.strength >= 80 else "A",
+                                        "fvg_type": "Bullish" if f.type == "BULLISH" else "Bearish",
+                                        "fvg_low": f.gap_low,
+                                        "fvg_high": f.gap_high,
+                                        "ce_level": f.ce_level,
+                                        "fill_pct": f.fill_pct,
+                                        "entry": ez.entry_price if ez else f.ce_level,
+                                        "sl": ez.stop_loss if ez else None,
+                                        "tp1": ez.tp1 if ez else None,
+                                        "tp2": ez.tp2 if ez else None,
+                                        "rr": ez.rr_tp2 if ez else None,
+                                        "timeframe": "1h",
+                                    },
+                                )
+                                if alert:
+                                    res = await _wa_service.send(WAMessage(to=phone, text=alert.message))
+                                    if res.get("ok"):
+                                        fired += 1
+                                    logs.append({"type": "FVG_HIT", "symbol": sym, "phone": phone, "ok": res.get("ok")})
+                            break
+
+                if sym in watched_sweep_syms:
+                    sw_res = sw_eng.analyze(df)
+                    latest_sw = sw_res.get("latest_sweep")
+                    if latest_sw and latest_sw.get("is_confirmed") and latest_sw.get("sweep_bar_idx", 0) >= len(df) - 3:
+                        for phone, cfg in configs.items():
+                            if not cfg.enabled or not cfg.sweep_confirmed or (cfg.symbols and sym not in cfg.symbols):
+                                continue
+                            alert = _alert_engine.generate_alert(
+                                AlertType.SWEEP_CONFIRMED,
+                                sym,
+                                cfg,
+                                {
+                                    "score": max(cfg.min_score, int(latest_sw.get("quality_score", 75))),
+                                    "grade": "A+" if latest_sw.get("signal_grade") == "A+" else "A",
+                                    "sweep_type": latest_sw.get("sweep_type", "Liquidity Sweep"),
+                                    "swept_level": latest_sw.get("pool_price"),
+                                    "displacement": latest_sw.get("has_displacement", True),
+                                    "entry": latest_sw.get("entry_zone_low"),
+                                    "sl": latest_sw.get("invalidation"),
+                                    "timeframe": "1h",
+                                },
+                            )
+                            if alert:
+                                res = await _wa_service.send(WAMessage(to=phone, text=alert.message))
+                                if res.get("ok"):
+                                    fired += 1
+                                logs.append({"type": "SWEEP_CONFIRMED", "symbol": sym, "phone": phone, "ok": res.get("ok")})
+            except Exception as e:
+                logger.debug(f"Independent alert check failed for {sym}: {e}")
+
+    return fired, logs
 
 
 # ── Main Scan Cycle (No DB) ───────────────────────────────────────────────────
@@ -163,12 +334,19 @@ async def _run_scan_cycle(db_factory=None):
     setups = get_cache_snapshot()
     scan_state["cache_size"] = len(setups)
 
-    if not setups:
-        return 0, 0, [{"info": f"Cache empty — waiting for auto_scheduler to generate setups (runs every 5 min)"}]
-
     symbols = list({s.symbol for s in setups})
-    prices  = await _fetch_prices(symbols)
+    prices  = await _fetch_prices(symbols) if symbols else {}
     scan_state["symbols_checked"] = len(symbols)
+
+    # Run independent alerts (Price Alerts, Killzone Start, FVG Hit, Sweep Confirmed)
+    ind_fired, ind_logs = await _evaluate_independent_alerts(prices)
+    alerts_fired += ind_fired
+    cycle_log.extend(ind_logs)
+
+    if not setups:
+        if not cycle_log:
+            cycle_log.append({"info": "Cache empty — independent alerts checked"})
+        return alerts_fired, 0, cycle_log
 
     session = _current_session()
     sem = asyncio.Semaphore(CONCURRENCY_LIMIT)

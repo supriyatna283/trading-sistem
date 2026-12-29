@@ -64,8 +64,10 @@ export function BacktestWinRateWidget({ symbol, timeframe }: { symbol: string; t
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ fontSize: "1.1rem" }}>🕰️</span>
           <div>
-            <div style={{ fontWeight: 800, fontSize: "0.85rem", color: "#fff" }}>Historical Win Rate</div>
-            <div style={{ fontSize: "0.6rem", color: "var(--text-muted)" }}>Dynamic Lookback ({data.summary.total_trades || 0} setups)</div>
+            <div style={{ fontWeight: 800, fontSize: "0.85rem", color: "#fff" }}>Historical Strategy Benchmark</div>
+            <div style={{ fontSize: "0.6rem", color: "var(--text-muted)" }}>
+              SetupGenerator V5 (Score 18) · {timeframe.toUpperCase()} Lookback ({data.summary.total_trades || 0} setups) — referensi statistik pair, bukan simulasi 24-pt ICT live checklist
+            </div>
           </div>
         </div>
         <div style={{ padding: "4px 10px", borderRadius: 8, background: `${color}15`, border: `1px solid ${color}40`, color, fontSize: "0.85rem", fontWeight: 900 }}>

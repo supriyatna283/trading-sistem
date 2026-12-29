@@ -14,6 +14,33 @@ import {
   ColorType,
 } from "lightweight-charts";
 import { formatPrice as fmtPrice, API_URL } from "@/lib/utils";
+import { getNYKillzoneUTCRangesForDate } from "@/lib/killzones";
+import {
+  IndicatorConfig,
+  DEFAULT_INDICATOR_CONFIG,
+  loadIndicatorConfig,
+  saveIndicatorConfig,
+  calculateMA,
+  calculateRSI,
+  calculateMACD,
+  calculateBollingerBands,
+  calculateATR,
+  calculateVWAP,
+  calculateVolumeProfile,
+  calculateADRConsumedPct,
+  IncrementalIndicatorState,
+  buildIncrementalState,
+  computeTickIndicators,
+} from "./chartIndicators";
+import {
+  DrawingToolMode,
+  AnchorPoint,
+  DrawingObject,
+  loadDrawingsV2,
+  saveDrawingsV2,
+  snapPriceWithMagnet,
+  renderDrawingsOnCanvas,
+} from "./chartDrawings";
 
 // ---------------------------------------------------------------
 // Prop Types
@@ -80,15 +107,20 @@ interface Props {
   timeframeInterval?: string;
   /** MTF grid: slimmer header, hide indicator/tools bar */
   compactToolbar?: boolean;
+  /** Hide duplicate internal timeframe selector when parent renders its own topbar TF buttons */
+  hideInternalTimeframes?: boolean;
+  /** Optional key levels from SymbolNotesPanel plotted directly onto the chart */
+  noteKeyLevels?: { label: string; price: number }[];
   /** Optional provenance passed by parent (e.g. MTF grid) */
   dataSource?: string;
   isSynthetic?: boolean;
   /** Notify parent when timeframe changes via internal chart toolbar */
   onTimeframeChange?: (tf: string) => void;
-  /** Notify parent of live price + AutoFib state (for ICTContextPanel) */
+  /** Notify parent of live price + AutoFib + ADR state (for ICTContextPanel) */
   onContextChange?: (ctx: {
     lastPrice: number | null;
     fibData: ReturnType<typeof calculateFibonacciAuto>;
+    adr?: number;
   }) => void;
 }
 
@@ -110,10 +142,9 @@ interface IndicatorState {
 }
 
 type ChartStyle = "candlestick" | "line" | "area";
-type DrawingMode = "none" | "hline" | "fibonacci";
 type CandleTheme = "neon" | "classic" | "ocean" | "monochrome";
 
-const TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"];
+const TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"];
 
 const CANDLE_THEMES: Record<CandleTheme, any> = {
   neon: {
@@ -170,102 +201,6 @@ function priceLine(
   lineWidth: 1 | 2 | 3 | 4 = 1,
 ) {
   return series.createPriceLine({ price, color, lineStyle: style, lineWidth, axisLabelVisible: true, title });
-}
-
-function calculateEMA(data: any[], period: number): LineData<Time>[] {
-  if (data.length === 0) return [];
-  const k = 2 / (period + 1);
-  let ema = data[0].close;
-  return data.map(d => {
-    ema = (d.close - ema) * k + ema;
-    return { time: d.time, value: ema };
-  });
-}
-
-function calculateRSI(data: any[], period: number = 14): LineData<Time>[] {
-  if (data.length < period + 1) return [];
-  const rsiData: LineData<Time>[] = [];
-  let gains = 0, losses = 0;
-
-  for (let i = 1; i <= period; i++) {
-    const diff = data[i].close - data[i - 1].close;
-    if (diff > 0) gains += diff;
-    else losses -= diff;
-  }
-
-  let avgGain = gains / period;
-  let avgLoss = losses / period;
-  let rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-  rsiData.push({ time: data[period].time, value: 100 - 100 / (1 + rs) });
-
-  for (let i = period + 1; i < data.length; i++) {
-    const diff = data[i].close - data[i - 1].close;
-    const gain = diff > 0 ? diff : 0;
-    const loss = diff < 0 ? -diff : 0;
-    avgGain = (avgGain * (period - 1) + gain) / period;
-    avgLoss = (avgLoss * (period - 1) + loss) / period;
-    rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-    rsiData.push({ time: data[i].time, value: 100 - 100 / (1 + rs) });
-  }
-  return rsiData;
-}
-
-function calculateMACD(data: any[], fast = 12, slow = 26, signal = 9) {
-  if (data.length < slow + signal) return { macdLine: [], signalLine: [], histogram: [] };
-
-  const emaFast = calculateEMA(data, fast);
-  const emaSlow = calculateEMA(data, slow);
-
-  const macdLine: LineData<Time>[] = [];
-  for (let i = 0; i < emaFast.length; i++) {
-    const sVal = emaSlow[i]?.value ?? 0;
-    const fVal = emaFast[i]?.value ?? 0;
-    macdLine.push({ time: emaFast[i].time, value: fVal - sVal });
-  }
-
-  const signalLine: LineData<Time>[] = [];
-  if (macdLine.length >= signal) {
-    const k = 2 / (signal + 1);
-    let ema = macdLine[0].value;
-    for (let i = 0; i < macdLine.length; i++) {
-      ema = (macdLine[i].value - ema) * k + ema;
-      signalLine.push({ time: macdLine[i].time, value: ema });
-    }
-  }
-
-  const histogram: HistogramData<Time>[] = [];
-  for (let i = 0; i < macdLine.length; i++) {
-    const sig = signalLine[i]?.value ?? 0;
-    const val = macdLine[i].value - sig;
-    histogram.push({
-      time: macdLine[i].time,
-      value: val,
-      color: val >= 0
-        ? (i > 0 && val >= (histogram[i - 1]?.value ?? 0) ? "rgba(34,197,94,0.8)" : "rgba(34,197,94,0.4)")
-        : (i > 0 && val <= (histogram[i - 1]?.value ?? 0) ? "rgba(239,68,68,0.8)" : "rgba(239,68,68,0.4)"),
-    });
-  }
-
-  return { macdLine, signalLine, histogram };
-}
-
-function calculateBollingerBands(data: any[], period = 20, stdDev = 2) {
-  const upper: LineData<Time>[] = [];
-  const middle: LineData<Time>[] = [];
-  const lower: LineData<Time>[] = [];
-
-  for (let i = period - 1; i < data.length; i++) {
-    const slice = data.slice(i - period + 1, i + 1);
-    const avg = slice.reduce((s: number, d: any) => s + d.close, 0) / period;
-    const variance = slice.reduce((s: number, d: any) => s + Math.pow(d.close - avg, 2), 0) / period;
-    const sd = Math.sqrt(variance);
-
-    const t = data[i].time;
-    middle.push({ time: t, value: avg });
-    upper.push({ time: t, value: avg + stdDev * sd });
-    lower.push({ time: t, value: avg - stdDev * sd });
-  }
-  return { upper, middle, lower };
 }
 
 // ── Adaptive lookback per timeframe ──
@@ -483,86 +418,6 @@ function buildConfluenceZones(
   return zones;
 }
 
-// ── Compute ATR (Average True Range) over last N bars ──
-function calculateATR(data: any[], period = 14): number {
-  if (data.length < period + 1) return 0;
-  const slice = data.slice(-period - 1);
-  const trs = slice.slice(1).map((d, i) => {
-    const prev = slice[i];
-    return Math.max(d.high - d.low, Math.abs(d.high - prev.close), Math.abs(d.low - prev.close));
-  });
-  return trs.reduce((a, b) => a + b, 0) / trs.length;
-}
-
-// ── Session VWAP (anchored to UTC day) ──
-function calculateVWAP(data: any[]): LineData<Time>[] {
-  const out: LineData<Time>[] = [];
-  let cumTPV = 0;
-  let cumVol = 0;
-  let currentDay = -1;
-  for (const d of data) {
-    const day = Math.floor(((d.time as number) * 1000) / 86400000);
-    if (day !== currentDay) {
-      currentDay = day;
-      cumTPV = 0;
-      cumVol = 0;
-    }
-    const tp = (d.high + d.low + d.close) / 3;
-    const v = d.volume || 0;
-    cumTPV += tp * v;
-    cumVol += v;
-    out.push({ time: d.time, value: cumVol > 0 ? cumTPV / cumVol : d.close });
-  }
-  return out;
-}
-
-// ── Fixed-range Volume Profile (POC + 70% Value Area) ──
-function calculateVolumeProfile(data: any[], bins = 24): { poc: number; vah: number; val: number } | null {
-  if (data.length < 20) return null;
-  let priceMin = Infinity, priceMax = -Infinity;
-  for (const d of data) {
-    if (d.low < priceMin) priceMin = d.low;
-    if (d.high > priceMax) priceMax = d.high;
-  }
-  if (!(priceMax > priceMin)) return null;
-  const binSize = (priceMax - priceMin) / bins;
-  const volumeAtPrice = new Array(bins).fill(0);
-  for (const d of data) {
-    const v = d.volume || 0;
-    const candleRange = (d.high - d.low) || binSize;
-    for (let b = 0; b < bins; b++) {
-      const bLow = priceMin + b * binSize;
-      const bHigh = bLow + binSize;
-      const overlap = Math.max(0, Math.min(d.high, bHigh) - Math.max(d.low, bLow));
-      volumeAtPrice[b] += v * (overlap / candleRange);
-    }
-  }
-  let pocIdx = 0;
-  for (let b = 1; b < bins; b++) if (volumeAtPrice[b] > volumeAtPrice[pocIdx]) pocIdx = b;
-  const poc = priceMin + (pocIdx + 0.5) * binSize;
-  const totalVol = volumeAtPrice.reduce((a, b) => a + b, 0);
-  const target = totalVol * 0.70;
-  let vaVol = volumeAtPrice[pocIdx];
-  let lowIdx = pocIdx, highIdx = pocIdx;
-  while (vaVol < target && (lowIdx > 0 || highIdx < bins - 1)) {
-    const expandLow = lowIdx > 0 ? volumeAtPrice[lowIdx - 1] : 0;
-    const expandHigh = highIdx < bins - 1 ? volumeAtPrice[highIdx + 1] : 0;
-    if (expandHigh >= expandLow && highIdx < bins - 1) {
-      highIdx++; vaVol += volumeAtPrice[highIdx];
-    } else if (lowIdx > 0) {
-      lowIdx--; vaVol += volumeAtPrice[lowIdx];
-    } else {
-      break;
-    }
-  }
-  return {
-    poc,
-    vah: priceMin + (highIdx + 1) * binSize,
-    val: priceMin + lowIdx * binSize,
-  };
-}
-
-
 // ---------------------------------------------------------------
 export default function TradingViewChart({
   symbol = "BTCUSDT",
@@ -574,6 +429,8 @@ export default function TradingViewChart({
   autoFetchSMC = false,
   timeframeInterval = "1h",
   compactToolbar = false,
+  hideInternalTimeframes = false,
+  noteKeyLevels = [],
   dataSource: propDataSource,
   isSynthetic: propIsSynthetic,
   onTimeframeChange,
@@ -682,36 +539,114 @@ export default function TradingViewChart({
   const [srLevels, setSrLevels] = useState<{ supports: number[]; resistances: number[] }>({ supports: [], resistances: [] });
   const [atrValue, setAtrValue] = useState(0);
   const [vpLevels, setVpLevels] = useState<{ poc: number; vah: number; val: number } | null>(null);
+  const [retryTrigger, setRetryTrigger] = useState(0);
 
-  // Drawing tool state
-  const [drawingMode, setDrawingMode] = useState<DrawingMode>("none");
-  const [drawingsCount, setDrawingsCount] = useState(0);
-  const userDrawingsRef = useRef<any[]>([]);
+  // Customizable Indicator Parameters (EMA/SMA periods, RSI, MACD, BB)
+  const [indConfig, setIndConfig] = useState<IndicatorConfig>(DEFAULT_INDICATOR_CONFIG);
+  const indConfigRef = useRef<IndicatorConfig>(DEFAULT_INDICATOR_CONFIG);
+  indConfigRef.current = indConfig;
+  const [showIndSettings, setShowIndSettings] = useState(false);
+  const wsIndStateRef = useRef<IncrementalIndicatorState | null>(null);
+  const adrRef = useRef<number | undefined>(undefined);
 
-  // Fibonacci state
-  const [fibAnchor, setFibAnchor] = useState<{ price: number } | null>(null);
-  const fibLinesRef = useRef<any[]>([]);
-
-  // ── Refs to expose current drawing state to chart click handler WITHOUT re-triggering chart rebuild ──
-  const drawingModeRef = useRef<DrawingMode>("none");
-  const fibAnchorRef = useRef<{ price: number } | null>(null);
-  drawingModeRef.current = drawingMode;
-  fibAnchorRef.current = fibAnchor;
-
-  // ── Countdown Timer ──
   useEffect(() => {
-    const tfMs: Record<string, number> = { "1m": 60000, "5m": 300000, "15m": 900000, "30m": 1800000, "1h": 3600000, "4h": 14400000, "1d": 86400000, "1w": 604800000 };
+    setIndConfig(loadIndicatorConfig());
+  }, []);
+
+  // Full Interactive Drawing Engine state (Trendline, Rectangle, Fib, Long/Short Pos, Ruler, Text, H-Line)
+  const [drawingMode, setDrawingMode] = useState<DrawingToolMode>("none");
+  const [magnetMode, setMagnetMode] = useState(false);
+  const [drawings, setDrawings] = useState<DrawingObject[]>([]);
+  const [undoStack, setUndoStack] = useState<DrawingObject[][]>([]);
+  const [redoStack, setRedoStack] = useState<DrawingObject[][]>([]);
+  const [pendingAnchor, setPendingAnchor] = useState<AnchorPoint | null>(null);
+  const [textModalPoint, setTextModalPoint] = useState<AnchorPoint | null>(null);
+  const [textModalInput, setTextModalInput] = useState("");
+
+  // Refs for stable event listeners (zero chart rebuilds on mode change)
+  const drawingModeRef = useRef<DrawingToolMode>("none");
+  const magnetModeRef = useRef<boolean>(false);
+  const drawingsRef = useRef<DrawingObject[]>([]);
+  const pendingAnchorRef = useRef<AnchorPoint | null>(null);
+  const previewCursorRef = useRef<AnchorPoint | null>(null);
+  drawingModeRef.current = drawingMode;
+  magnetModeRef.current = magnetMode;
+  drawingsRef.current = drawings;
+  pendingAnchorRef.current = pendingAnchor;
+
+  const drawingsCount = drawings.length;
+
+  // Load persisted drawings on symbol change
+  useEffect(() => {
+    const loaded = loadDrawingsV2(symbol);
+    setDrawings(loaded);
+    drawingsRef.current = loaded;
+    setUndoStack([]);
+    setRedoStack([]);
+    setPendingAnchor(null);
+  }, [symbol]);
+
+  const commitDrawings = useCallback((next: DrawingObject[]) => {
+    setUndoStack(prev => [...prev.slice(-29), drawingsRef.current]);
+    setRedoStack([]);
+    setDrawings(next);
+    drawingsRef.current = next;
+    saveDrawingsV2(symbol, next);
+  }, [symbol]);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack(prev => {
+      if (prev.length === 0) return prev;
+      const previous = prev[prev.length - 1];
+      setRedoStack(r => [...r, drawingsRef.current]);
+      setDrawings(previous);
+      drawingsRef.current = previous;
+      saveDrawingsV2(symbol, previous);
+      return prev.slice(0, -1);
+    });
+  }, [symbol]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack(prev => {
+      if (prev.length === 0) return prev;
+      const nextState = prev[prev.length - 1];
+      setUndoStack(u => [...u, drawingsRef.current]);
+      setDrawings(nextState);
+      drawingsRef.current = nextState;
+      saveDrawingsV2(symbol, nextState);
+      return prev.slice(0, -1);
+    });
+  }, [symbol]);
+
+  // Active series helper — fixes bug where switching to Line/Area hid all candleSeries price lines
+  const getActiveSeries = useCallback((): ISeriesApi<"Candlestick"> | ISeriesApi<"Line"> | ISeriesApi<"Area"> | null => {
+    const style = chartStyleRef.current;
+    if (style === "line") return lineSeriesRef.current || seriesRef.current;
+    if (style === "area") return areaSeriesRef.current || seriesRef.current;
+    return seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
+  }, []);
+
+  // ── Countdown Timer (fixes 1w alignment to Monday 00:00 UTC instead of Unix Epoch Thursday) ──
+  useEffect(() => {
+    const tfMs: Record<string, number> = {
+      "1m": 60000, "5m": 300000, "15m": 900000, "30m": 1800000,
+      "1h": 3600000, "2h": 7200000, "4h": 14400000, "1d": 86400000, "1w": 604800000,
+    };
+    const MONDAY_EPOCH_OFFSET_MS = 4 * 86400000; // 1970-01-01 was Thursday; +4 days = Monday 00:00 UTC
     const updateCountdown = () => {
       const ms = tfMs[timeframe] || 3600000;
       const now = Date.now();
-      const currentCandleStart = Math.floor(now / ms) * ms;
+      const offset = timeframe === "1w" ? MONDAY_EPOCH_OFFSET_MS : 0;
+      const currentCandleStart = Math.floor((now - offset) / ms) * ms + offset;
       const nextCandleStart = currentCandleStart + ms;
       const remaining = Math.max(0, Math.floor((nextCandleStart - now) / 1000));
-      const h = Math.floor(remaining / 3600);
+      const d = Math.floor(remaining / 86400);
+      const h = Math.floor((remaining % 86400) / 3600);
       const m = Math.floor((remaining % 3600) / 60);
       const s = remaining % 60;
       let str = "";
-      if (h > 0) str += `${h}h `;
+      if (d > 0) str += `${d}d `;
+      if (h > 0 || d > 0) str += `${h}h `;
       str += `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
       setCountdown(str);
     };
@@ -720,16 +655,27 @@ export default function TradingViewChart({
     return () => clearInterval(timer);
   }, [timeframe]);
 
-  // ── ESC key handler & Custom Events ──
+  // ── Keyboard shortcuts (ESC cancel, Ctrl+Z undo, Ctrl+Y redo) & Custom Events ──
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (drawingMode !== "none" && e.key === "Escape") { setDrawingMode("none"); setFibAnchor(null); }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === "Escape") {
+        setDrawingMode("none");
+        setPendingAnchor(null);
+        setTextModalPoint(null);
+        previewCursorRef.current = null;
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
+        e.preventDefault();
+        handleRedo();
+      }
     };
-    
-    // FIX #13: Interactive SMC Strip
-    const handleHighlightSMC = (e: any) => {
+
+    const handleHighlightSMC = () => {
       setIndicators(prev => ({ ...prev, smcZones: true }));
-      // Scroll back slightly to ensure user sees historical zones
       if (chartRef.current) {
         chartRef.current.timeScale().scrollToPosition(10, true);
       }
@@ -737,12 +683,11 @@ export default function TradingViewChart({
 
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("chart:highlightSMC", handleHighlightSMC);
-    
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("chart:highlightSMC", handleHighlightSMC);
     };
-  }, [drawingMode]);
+  }, [handleUndo, handleRedo]);
 
   useEffect(() => { setTimeframe(timeframeInterval); }, [timeframeInterval]);
 
@@ -834,32 +779,20 @@ export default function TradingViewChart({
     if (symbol && timeframe) fetchSR(symbol, timeframe);
   }, [symbol, timeframe, fetchSR]);
 
-  // ── Load/save drawings via localStorage ──
-  const saveDrawings = useCallback((sym: string, drawings: { price: number; label: string }[]) => {
-    try { localStorage.setItem(drawingsStorageKey(sym), JSON.stringify(drawings)); } catch (_) {}
-  }, []);
-
-  const loadSavedDrawings = useCallback((sym: string): { price: number; label: string }[] => {
-    try {
-      const raw = localStorage.getItem(drawingsStorageKey(sym));
-      return raw ? JSON.parse(raw) : [];
-    } catch (_) { return []; }
-  }, []);
-
-  // ── Clear price lines ──
+  // ── Clear price lines from ALL series (prevents orphaned lines across style switches) ──
   const clearPriceLines = () => {
-    const activeSeries = seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
-    if (activeSeries) {
-      priceLineRefs.current.forEach(pl => {
-        try { activeSeries.removePriceLine(pl); } catch (_) { }
+    const allSeries = [seriesRef.current, lineSeriesRef.current, areaSeriesRef.current].filter(Boolean);
+    priceLineRefs.current.forEach(pl => {
+      allSeries.forEach(ser => {
+        try { ser?.removePriceLine(pl); } catch (_) { }
       });
-    }
+    });
     priceLineRefs.current = [];
   };
 
-  // ── Draw annotations ──
+  // ── Draw annotations (attached to currently ACTIVE visible series + Symbol Notes Key Levels) ──
   const drawAnnotations = useCallback((showSMC = true) => {
-    const series = seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
+    const series = getActiveSeries();
     if (!series) return;
 
     clearPriceLines();
@@ -876,6 +809,18 @@ export default function TradingViewChart({
       if (s.take_profit_3) lines.push(priceLine(series, s.take_profit_3, "🎯 TP3", "#6ee7b7", LineStyle.Dashed, 1));
     }
 
+    // Symbol Notes Key Levels plotted directly on chart
+    if (noteKeyLevels && noteKeyLevels.length > 0) {
+      noteKeyLevels.forEach(kl => {
+        if (!kl || typeof kl.price !== "number" || isNaN(kl.price) || kl.price <= 0) return;
+        const u = (kl.label || "").toUpperCase();
+        const clr = u.includes("S") || u.includes("SUP") ? "#22c55e"
+          : u.includes("R") || u.includes("RES") || u.includes("TP") ? "#ef4444"
+          : "#38bdf8";
+        lines.push(priceLine(series, kl.price, `📝 ${kl.label}`, clr, LineStyle.Dotted, 1));
+      });
+    }
+
     // S/R lines
     if (indicators.supportResistance) {
       srLevels.supports.slice(0, 3).forEach((sv, i) => {
@@ -886,9 +831,74 @@ export default function TradingViewChart({
       });
     }
 
+    // Re-attach Volume Profile lines to active series
+    if (indicators.volumeProfile && vpLevels) {
+      lines.push(priceLine(series, vpLevels.poc, "POC", "#f59e0b", LineStyle.Solid, 2));
+      lines.push(priceLine(series, vpLevels.vah, "VAH", "rgba(34,197,94,0.65)", LineStyle.Dashed, 1));
+      lines.push(priceLine(series, vpLevels.val, "VAL", "rgba(239,68,68,0.65)", LineStyle.Dashed, 1));
+    }
+
+    // Re-attach AutoFib / HTF Fib / Confluence Zones to active series (fixes toggle OFF & Line/Area switch!)
+    if (indicators.autoFib) {
+      const fibResult = autoFibDataRef.current;
+      const htfFib = htfFibDataRef.current;
+      const htfTf = HTF_MAP[timeframe] ?? "1d";
+      const majorZones = confluenceZones.filter(z => z.isMajor);
+
+      if (fibResult) {
+        fibResult.levels.forEach(lvl => {
+          const insideMajor = majorZones.some(z => lvl.price >= z.priceLow && lvl.price <= z.priceHigh);
+          const lineWidth: 1 | 2 | 3 | 4 = lvl.isKey ? 2 : 1;
+          const lineStyle = lvl.isExtension ? LineStyle.Dashed : lvl.isKey ? LineStyle.Solid : LineStyle.Dashed;
+          lines.push(series.createPriceLine({
+            price: lvl.price,
+            color: lvl.color,
+            lineStyle,
+            lineWidth,
+            axisLabelVisible: !insideMajor,
+            title: insideMajor ? "" : `${lvl.isExtension ? "🎯 " : ""}Fib ${lvl.label}`,
+          }));
+        });
+      }
+
+      if (htfFib) {
+        htfFib.levels.filter(l => l.isKey).forEach(lvl => {
+          const insideMajor = majorZones.some(z => lvl.price >= z.priceLow && lvl.price <= z.priceHigh);
+          const htfColor = lvl.isExtension
+            ? lvl.color.replace(/,[\d.]+\)/, ",0.45)")
+            : lvl.isGolden ? "rgba(250,204,21,0.35)" : lvl.color.replace(/,[\d.]+\)/, ",0.30)");
+          lines.push(series.createPriceLine({
+            price: lvl.price,
+            color: htfColor,
+            lineStyle: LineStyle.LargeDashed,
+            lineWidth: 1,
+            axisLabelVisible: !insideMajor,
+            title: insideMajor ? "" : `HTF ${lvl.isExtension ? "🎯" : ""} Fib ${lvl.label} (${htfTf})`,
+          }));
+        });
+      }
+
+      confluenceZones.slice(0, 8).forEach(zone => {
+        lines.push(series.createPriceLine({
+          price: zone.priceHigh,
+          color: zone.borderColor,
+          lineStyle: zone.isMajor ? LineStyle.Solid : LineStyle.Dashed,
+          lineWidth: zone.isMajor ? 2 : 1,
+          axisLabelVisible: true,
+          title: zone.label,
+        }));
+        lines.push(series.createPriceLine({
+          price: zone.priceLow,
+          color: zone.borderColor,
+          lineStyle: zone.isMajor ? LineStyle.Solid : LineStyle.Dashed,
+          lineWidth: 1,
+          axisLabelVisible: false,
+          title: "",
+        }));
+      });
+    }
+
     if (showSMC) {
-      // Order Blocks and FVGs are rendered as time-anchored boxes on the canvas overlay
-      // to avoid duplicate full-width priceLine clutter. Only Equal High/Low liquidity pools use priceLines.
       smcLiquidity.slice(0, 8).forEach((liq) => {
         const color = liq.type === "EQUAL_HIGH" ? "rgba(239,68,68,0.55)" : "rgba(34,197,94,0.55)";
         const label = liq.type === "EQUAL_HIGH" ? "EQ High" : "EQ Low";
@@ -897,10 +907,8 @@ export default function TradingViewChart({
     }
 
     priceLineRefs.current = lines;
-
-    // Structure markers are now handled by syncMarkers()
     syncMarkers();
-  }, [setup, effectiveOBs, effectiveFVGs, effectiveMarkers, srLevels, indicators.supportResistance, chartStyle, smcLiquidity]);
+  }, [setup, noteKeyLevels, srLevels, indicators.supportResistance, indicators.volumeProfile, indicators.autoFib, vpLevels, confluenceZones, timeframe, chartStyle, smcLiquidity, getActiveSeries]);
 
   const syncMarkers = useCallback(() => {
     const series = seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
@@ -982,11 +990,11 @@ export default function TradingViewChart({
 
   useEffect(() => { drawAnnotations(indicators.smcZones); }, [drawAnnotations, indicators.smcZones]);
 
-  // ── ICT Canvas Overlay — redraws on every scroll/zoom and data change ─────
+  // ── ICT + Drawings Canvas Overlay — redraws on scroll, zoom, ResizeObserver & pointer drag ─────
   const redrawCanvasOverlay = useCallback(() => {
     const canvas = overlayCanvasRef.current;
     const chart  = chartRef.current;
-    const series = seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
+    const series = getActiveSeries();
     if (!canvas || !chart || !series) return;
 
     const ctx = canvas.getContext("2d");
@@ -1003,17 +1011,8 @@ export default function TradingViewChart({
     const tf   = timeframeRef.current;
     const data = chartDataRef.current;
 
-    // ── 1. Kill Zone vertical shading ──────────────────────────────────────
-    // Only draw on intraday TFs (skip 1d/1w/1M)
+    // ── 1. Kill Zone vertical shading (NY EST/EDT DST-Aware) ──────────────
     if (ind?.sessions && data.length > 0 && !tf.includes("d") && !tf.includes("w")) {
-      const KILL_ZONES = [
-        { start: 0,  end:  3, rgb: "245,158,11",  label: "Asia" },
-        { start: 7,  end: 10, rgb: "96,165,250",  label: "London" },
-        { start: 12, end: 15, rgb: "52,211,153",  label: "NY" },
-        { start: 15, end: 17, rgb: "167,139,250", label: "PWR" },
-      ];
-
-      // Build a map of unique days from visible candles
       const visibleRange = ts.getVisibleLogicalRange();
       if (visibleRange) {
         const fromIdx = Math.max(0, Math.floor(visibleRange.from));
@@ -1028,9 +1027,10 @@ export default function TradingViewChart({
           if (seenDays.has(dayStart)) continue;
           seenDays.add(dayStart);
 
-          for (const kz of KILL_ZONES) {
-            const kzStartTs = dayStart + kz.start * 3600;
-            const kzEndTs   = dayStart + kz.end   * 3600;
+          const kzRanges = getNYKillzoneUTCRangesForDate(d);
+          for (const kz of kzRanges) {
+            const kzStartTs = dayStart + kz.utcStart * 3600;
+            const kzEndTs   = dayStart + kz.utcEnd   * 3600;
             const x1 = ts.timeToCoordinate(kzStartTs as Time);
             const x2 = ts.timeToCoordinate(kzEndTs   as Time);
             if (x1 === null || x2 === null) continue;
@@ -1038,11 +1038,9 @@ export default function TradingViewChart({
             const width = Math.abs(x2 - x1);
             if (width < 1) continue;
 
-            // Shaded band
             ctx.fillStyle = `rgba(${kz.rgb},0.06)`;
             ctx.fillRect(left, 0, width, H);
 
-            // Top border line
             ctx.strokeStyle = `rgba(${kz.rgb},0.25)`;
             ctx.lineWidth = 1;
             ctx.setLineDash([3, 4]);
@@ -1052,9 +1050,8 @@ export default function TradingViewChart({
             ctx.stroke();
             ctx.setLineDash([]);
 
-            // Label at top of the band
             if (width > 30) {
-              ctx.fillStyle = `rgba(${kz.rgb},0.55)`;
+              ctx.fillStyle = `rgba(${kz.rgb},0.65)`;
               ctx.font = "bold 9px 'Inter', sans-serif";
               ctx.fillText(kz.label, left + 4, 14);
             }
@@ -1215,25 +1212,64 @@ export default function TradingViewChart({
         ctx.fillText("💧", x - 6, sweepHigh ? wickY - 4 : wickY + 14);
       }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // stable — reads everything from refs
 
-  // Subscribe to chart scroll/zoom to redraw overlay
+    // ── 5. User Interactive Drawings (H-Line, Trendline, Rectangle, Fib, Long/Short Pos, Ruler, Text) ──
+    if (!compactToolbar) {
+      const preview =
+        pendingAnchorRef.current && previewCursorRef.current && drawingModeRef.current !== "none"
+          ? { mode: drawingModeRef.current, p1: pendingAnchorRef.current, cursor: previewCursorRef.current }
+          : null;
+      renderDrawingsOnCanvas(ctx, W, H, chart, series, data, drawingsRef.current, preview);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compactToolbar, getActiveSeries]);
+
+  // Subscribe to scroll/zoom, ResizeObserver (sidebar toggle), and vertical price-scale drag
   useEffect(() => {
     const chart = chartRef.current;
-    if (!chart) return;
+    const container = mainContainerRef.current;
+    if (!chart || !container) return;
+
     chart.timeScale().subscribeVisibleLogicalRangeChange(redrawCanvasOverlay);
+
+    const ro = new ResizeObserver(() => {
+      if (!mainContainerRef.current || !overlayCanvasRef.current) return;
+      const cw = mainContainerRef.current.clientWidth;
+      const ch = mainContainerRef.current.clientHeight;
+      if (cw > 0 && ch > 0) {
+        overlayCanvasRef.current.width = cw;
+        overlayCanvasRef.current.height = ch;
+        chart.applyOptions({ width: cw });
+        if (rsiContainerRef.current && rsiChartRef.current) rsiChartRef.current.applyOptions({ width: rsiContainerRef.current.clientWidth });
+        if (macdContainerRef.current && macdChartRef.current) macdChartRef.current.applyOptions({ width: macdContainerRef.current.clientWidth });
+        requestAnimationFrame(redrawCanvasOverlay);
+      }
+    });
+    ro.observe(container);
+
+    // Redraw during vertical price-scale dragging or wheel zoom
+    let rafId = 0;
+    const scheduleRedraw = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(redrawCanvasOverlay);
+    };
+    container.addEventListener("pointermove", scheduleRedraw);
+    container.addEventListener("wheel", scheduleRedraw, { passive: true });
+
     return () => {
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(redrawCanvasOverlay);
+      ro.disconnect();
+      container.removeEventListener("pointermove", scheduleRedraw);
+      container.removeEventListener("wheel", scheduleRedraw);
+      if (rafId) cancelAnimationFrame(rafId);
     };
-  // Re-subscribe when chart is rebuilt (chartRef won't trigger, but isLoading will)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoading, redrawCanvasOverlay]);
 
-  // Redraw on indicator/data changes
+  // Redraw on indicator, data, chartStyle, or drawing changes
   useEffect(() => {
     redrawCanvasOverlay();
-  }, [indicators.smcZones, indicators.sessions, effectiveOBs, effectiveFVGs, redrawCanvasOverlay]);
+  }, [indicators.smcZones, indicators.sessions, effectiveOBs, effectiveFVGs, drawings, pendingAnchor, chartStyle, redrawCanvasOverlay]);
 
 
 
@@ -1241,7 +1277,7 @@ export default function TradingViewChart({
     setIndicators(prev => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
-  // Apply indicator visibility
+  // Apply indicator visibility (price-line indicators like AutoFib/HTF/Confluence/VP are handled in drawAnnotations)
   useEffect(() => {
     ema20SeriesRef.current?.applyOptions({ visible: indicators.ema20 });
     ema50SeriesRef.current?.applyOptions({ visible: indicators.ema50 });
@@ -1251,26 +1287,6 @@ export default function TradingViewChart({
     bbMiddleRef.current?.applyOptions({ visible: indicators.bollingerBands });
     bbLowerRef.current?.applyOptions({ visible: indicators.bollingerBands });
     vwapSeriesRef.current?.applyOptions({ visible: indicators.vwap });
-    vpLinesRef.current.forEach(entry => {
-      try {
-        entry.pl.applyOptions({
-          color: indicators.volumeProfile ? entry.color : "rgba(0,0,0,0)",
-          axisLabelVisible: indicators.volumeProfile,
-          title: indicators.volumeProfile ? entry.title : "",
-        });
-      } catch (_) {}
-    });
-
-    // Auto Fib: show/hide all fib price lines via color transparency
-    autoFibLinesRef.current.forEach(entry => {
-      try {
-        entry.pl.applyOptions({
-          color: indicators.autoFib ? entry.color : "rgba(0,0,0,0)",
-          axisLabelVisible: indicators.autoFib,
-          title: indicators.autoFib ? `Fib ${entry.label}` : "",
-        });
-      } catch (_) {}
-    });
 
     requestAnimationFrame(() => {
       if (indicators.rsi && rsiContainerRef.current && rsiChartRef.current) {
@@ -1285,6 +1301,27 @@ export default function TradingViewChart({
 
     syncMarkers();
   }, [indicators, syncMarkers]);
+
+  // Recompute indicator series whenever user updates IndicatorConfig parameters (EMA/SMA periods, RSI, MACD, BB)
+  useEffect(() => {
+    const chartData = chartDataRef.current;
+    if (!chartData.length) return;
+    ema20SeriesRef.current?.setData(calculateMA(chartData, indConfig.maFast, indConfig.maType));
+    ema50SeriesRef.current?.setData(calculateMA(chartData, indConfig.maMid, indConfig.maType));
+    ema200SeriesRef.current?.setData(calculateMA(chartData, indConfig.maSlow, indConfig.maType));
+    const bb = calculateBollingerBands(chartData, indConfig.bbPeriod, indConfig.bbStdDev);
+    bbUpperRef.current?.setData(bb.upper);
+    bbMiddleRef.current?.setData(bb.middle);
+    bbLowerRef.current?.setData(bb.lower);
+    if (rsiSeriesRef.current) rsiSeriesRef.current.setData(calculateRSI(chartData, indConfig.rsiPeriod));
+    if (macdLineRef.current && macdSignalRef.current && macdHistRef.current) {
+      const m = calculateMACD(chartData, indConfig.macdFast, indConfig.macdSlow, indConfig.macdSignal);
+      macdLineRef.current.setData(m.macdLine);
+      macdSignalRef.current.setData(m.signalLine);
+      macdHistRef.current.setData(m.histogram);
+    }
+    wsIndStateRef.current = buildIncrementalState(chartData, indConfig);
+  }, [indConfig]);
 
   useEffect(() => {
     if (seriesRef.current) {
@@ -1367,74 +1404,62 @@ export default function TradingViewChart({
                   : tick.close >= tick.open ? "rgba(34,197,94,0.3)" : "rgba(239,68,68,0.3)",
             });
 
-            // ── Realtime indicator recalculation ──
+            // ── O(1) Incremental Realtime Indicator Updates (no full 500-bar recalculation per tick!) ──
             const currentData = chartDataRef.current;
             if (!currentData.length) return;
             const lastIdx = currentData.length - 1;
-            if ((currentData[lastIdx].time as number) === (tick.time as number)) {
-              currentData[lastIdx] = { ...currentData[lastIdx], ...tick };
+            const isNewBar = (currentData[lastIdx].time as number) !== (tick.time as number);
+            if (!isNewBar) {
+              currentData[lastIdx] = { ...currentData[lastIdx], ...tick, volume: volValue };
             } else {
               currentData.push({ ...tick, volume: volValue });
+              // Re-snapshot closed-bar state only once per new candle close
+              wsIndStateRef.current = buildIncrementalState(currentData, indConfigRef.current);
             }
 
             const liveInd = indicatorsRef.current;
             const liveTf = timeframeRef.current;
-            if (ema20SeriesRef.current && liveInd?.ema20) {
-              const d = calculateEMA(currentData, 20);
-              if (d.length) ema20SeriesRef.current.update(d[d.length - 1]);
-            }
-            if (ema50SeriesRef.current && liveInd?.ema50) {
-              const d = calculateEMA(currentData, 50);
-              if (d.length) ema50SeriesRef.current.update(d[d.length - 1]);
-            }
-            if (ema200SeriesRef.current && liveInd?.ema200) {
-              const d = calculateEMA(currentData, 200);
-              if (d.length) ema200SeriesRef.current.update(d[d.length - 1]);
-            }
-            if (liveInd?.bollingerBands) {
-              const bb = calculateBollingerBands(currentData);
-              if (bb.upper.length) {
-                bbUpperRef.current?.update(bb.upper[bb.upper.length - 1]);
-                bbMiddleRef.current?.update(bb.middle[bb.middle.length - 1]);
-                bbLowerRef.current?.update(bb.lower[bb.lower.length - 1]);
+            const incState = wsIndStateRef.current;
+            if (incState) {
+              const inc = computeTickIndicators(incState, currentData, { ...tick, volume: volValue }, indConfigRef.current);
+              if (ema20SeriesRef.current && liveInd?.ema20 && inc.maFast !== null) {
+                ema20SeriesRef.current.update({ time: inc.time, value: inc.maFast });
+              }
+              if (ema50SeriesRef.current && liveInd?.ema50 && inc.maMid !== null) {
+                ema50SeriesRef.current.update({ time: inc.time, value: inc.maMid });
+              }
+              if (ema200SeriesRef.current && liveInd?.ema200 && inc.maSlow !== null) {
+                ema200SeriesRef.current.update({ time: inc.time, value: inc.maSlow });
+              }
+              if (liveInd?.bollingerBands && inc.bb) {
+                bbUpperRef.current?.update({ time: inc.time, value: inc.bb.upper });
+                bbMiddleRef.current?.update({ time: inc.time, value: inc.bb.middle });
+                bbLowerRef.current?.update({ time: inc.time, value: inc.bb.lower });
+              }
+              if (vwapSeriesRef.current && liveInd?.vwap) {
+                vwapSeriesRef.current.update({ time: inc.time, value: inc.vwap });
+              }
+              if (rsiSeriesRef.current && liveInd?.rsi && inc.rsi !== null) {
+                rsiSeriesRef.current.update({ time: inc.time, value: inc.rsi });
+              }
+              if (macdHistRef.current && macdLineRef.current && macdSignalRef.current && liveInd?.macd && inc.macd) {
+                macdHistRef.current.update({ time: inc.time, value: inc.macd.hist, color: inc.macd.histColor });
+                macdLineRef.current.update({ time: inc.time, value: inc.macd.line });
+                macdSignalRef.current.update({ time: inc.time, value: inc.macd.signal });
               }
             }
-            if (vwapSeriesRef.current && liveInd?.vwap) {
-              const d = calculateVWAP(currentData);
-              if (d.length) vwapSeriesRef.current.update(d[d.length - 1]);
-            }
-            if (rsiSeriesRef.current && liveInd?.rsi) {
-              const rsiD = calculateRSI(currentData, 14);
-              if (rsiD.length) rsiSeriesRef.current.update(rsiD[rsiD.length - 1]);
-            }
-            if (macdHistRef.current && macdLineRef.current && macdSignalRef.current && liveInd?.macd) {
-              const m = calculateMACD(currentData);
-              if (m.histogram.length) macdHistRef.current.update(m.histogram[m.histogram.length - 1]);
-              if (m.macdLine.length) macdLineRef.current.update(m.macdLine[m.macdLine.length - 1]);
-              if (m.signalLine.length) macdSignalRef.current.update(m.signalLine[m.signalLine.length - 1]);
-            }
-            // Auto Fib: update price when swing changes
-            if (liveInd?.autoFib && autoFibDataRef.current) {
+            // Auto Fib: check swing update only on new bar or extreme break
+            if (liveInd?.autoFib && autoFibDataRef.current && (isNewBar || tick.high > autoFibDataRef.current.swingHigh || tick.low < autoFibDataRef.current.swingLow)) {
               const newFib = calculateFibonacciAuto(currentData, liveTf);
               if (newFib) {
-                const prev = autoFibDataRef.current;
-                const changed = Math.abs(newFib.swingHigh - prev.swingHigh) / prev.swingHigh > 0.0005
-                              || Math.abs(newFib.swingLow  - prev.swingLow)  / prev.swingLow  > 0.0005;
-                if (changed) {
-                  autoFibDataRef.current = newFib;
-                  newFib.levels.forEach((lvl, i) => {
-                    try {
-                      autoFibLinesRef.current[i]?.pl.applyOptions({ price: lvl.price });
-                    } catch (_) {}
-                  });
-                  // ── Sync markers ──
-                  syncMarkersRef.current();
-                }
+                autoFibDataRef.current = newFib;
+                syncMarkersRef.current();
               }
             }
             onContextChangeRef.current?.({
               lastPrice: tick.close,
               fibData: autoFibDataRef.current,
+              adr: adrRef.current,
             });
           } catch (e) { console.warn("WS message parse error:", e); }
         };
@@ -1621,11 +1646,11 @@ export default function TradingViewChart({
     bbLowerRef.current = bbLower;
     vwapSeriesRef.current = vwapSeries;
 
-    // ── RSI Sub-Chart ──
+    // ── RSI Sub-Chart (skipped in compactToolbar / MTF Grid to cut 24→8 instances!) ──
     let rsiChart: IChartApi | null = null;
     let rsiSeries: ISeriesApi<"Line"> | null = null;
 
-    if (rsiContainerRef.current) {
+    if (!compactToolbar && rsiContainerRef.current) {
       rsiChart = createChart(rsiContainerRef.current, {
         ...chartOptions as any,
         rightPriceScale: { borderColor: "rgba(42,49,66,0.4)", scaleMargins: { top: 0.1, bottom: 0.1 } },
@@ -1648,13 +1673,13 @@ export default function TradingViewChart({
 
     // (Stoch RSI removed — only RSI, MACD, Fibonacci are signal generators)
 
-    // ── MACD Sub-Chart ──
+    // ── MACD Sub-Chart (skipped in compactToolbar / MTF Grid) ──
     let macdChart: IChartApi | null = null;
     let macdLineSeries: ISeriesApi<"Line"> | null = null;
     let macdSignalSeries: ISeriesApi<"Line"> | null = null;
     let macdHistSeries: ISeriesApi<"Histogram"> | null = null;
 
-    if (macdContainerRef.current) {
+    if (!compactToolbar && macdContainerRef.current) {
       macdChart = createChart(macdContainerRef.current, {
         ...chartOptions as any,
         rightPriceScale: { borderColor: "rgba(42,49,66,0.4)", scaleMargins: { top: 0.1, bottom: 0.1 } },
@@ -1689,8 +1714,20 @@ export default function TradingViewChart({
       });
     });
 
-    // ── OHLCV Tooltip ──
+    // ── OHLCV Tooltip + Live Drawing Preview Cursor ──
     chart.subscribeCrosshairMove((param) => {
+      if (drawingModeRef.current !== "none" && pendingAnchorRef.current && param.point) {
+        const activeSer = getActiveSeries();
+        const rawP = activeSer?.coordinateToPrice(param.point.y);
+        const rawT = typeof param.time === "number"
+          ? param.time
+          : (chartDataRef.current.length ? (chartDataRef.current[chartDataRef.current.length - 1].time as number) : Math.floor(Date.now() / 1000));
+        if (rawP !== null && rawP !== undefined) {
+          const snapped = snapPriceWithMagnet(rawP, rawT, chartDataRef.current, magnetModeRef.current);
+          previewCursorRef.current = { time: rawT, price: snapped };
+          redrawCanvasOverlay();
+        }
+      }
       if (!param.time || !param.seriesData) {
         setTooltip(null);
         return;
@@ -1798,11 +1835,12 @@ export default function TradingViewChart({
           }));
           volumeSeries.setData(volumeData);
 
-          ema20Series.setData(calculateEMA(chartData, 20));
-          ema50Series.setData(calculateEMA(chartData, 50));
-          ema200Series.setData(calculateEMA(chartData, 200));
+          const cfg = indConfigRef.current;
+          ema20Series.setData(calculateMA(chartData, cfg.maFast, cfg.maType));
+          ema50Series.setData(calculateMA(chartData, cfg.maMid, cfg.maType));
+          ema200Series.setData(calculateMA(chartData, cfg.maSlow, cfg.maType));
 
-          const bb = calculateBollingerBands(chartData);
+          const bb = calculateBollingerBands(chartData, cfg.bbPeriod, cfg.bbStdDev);
           bbUpper.setData(bb.upper);
           bbMiddle.setData(bb.middle);
           bbLower.setData(bb.lower);
@@ -1810,201 +1848,81 @@ export default function TradingViewChart({
           // Session VWAP
           vwapSeries.setData(calculateVWAP(chartData));
 
-          // ATR for legend
+          // ATR & ADR for legend & ICTContextPanel
           setAtrValue(calculateATR(chartData, 14));
+          adrRef.current = calculateADRConsumedPct(chartData);
 
-          // Volume Profile (POC / VAH / VAL) over the loaded range
+          // Snapshot O(1) incremental state for live WS ticks
+          wsIndStateRef.current = buildIncrementalState(chartData, cfg);
+
+          // Volume Profile (POC / VAH / VAL) — drawn by drawAnnotations() onto active series
           const vp = calculateVolumeProfile(chartData);
           setVpLevels(vp);
-          vpLinesRef.current.forEach(entry => { try { candleSeries.removePriceLine(entry.pl); } catch (_) {} });
-          vpLinesRef.current = [];
-          if (vp && candleSeries) {
-            const show = indicators.volumeProfile;
-            const mk = (price: number, color: string, style: LineStyle, w: 1 | 2 | 3 | 4, title: string) =>
-              candleSeries.createPriceLine({ price, color: show ? color : "rgba(0,0,0,0)", lineStyle: style, lineWidth: w, axisLabelVisible: show, title: show ? title : "" });
-            vpLinesRef.current = [
-              { pl: mk(vp.poc, "#f59e0b", LineStyle.Solid, 2, "POC"), color: "#f59e0b", title: "POC" },
-              { pl: mk(vp.vah, "rgba(34,197,94,0.65)", LineStyle.Dashed, 1, "VAH"), color: "rgba(34,197,94,0.65)", title: "VAH" },
-              { pl: mk(vp.val, "rgba(239,68,68,0.65)", LineStyle.Dashed, 1, "VAL"), color: "rgba(239,68,68,0.65)", title: "VAL" },
-            ];
-          }
 
-          if (rsiSeries) rsiSeries.setData(calculateRSI(chartData, 14));
+          if (rsiSeries) rsiSeries.setData(calculateRSI(chartData, cfg.rsiPeriod));
 
           if (macdLineSeries && macdSignalSeries && macdHistSeries) {
-            const macd = calculateMACD(chartData);
+            const macd = calculateMACD(chartData, cfg.macdFast, cfg.macdSlow, cfg.macdSignal);
             macdLineSeries.setData(macd.macdLine);
             macdSignalSeries.setData(macd.signalLine);
             macdHistSeries.setData(macd.histogram);
           }
 
-          // ── Auto Fibonacci Overlay on main chart (v2 with fixed swing direction) ──
+          // ── Auto Fibonacci & HTF Fibonacci (drawn onto active series by drawAnnotations) ──
           const fibResult = calculateFibonacciAuto(chartData, timeframe);
           autoFibDataRef.current = fibResult;
-          autoFibLinesRef.current = [];
-          if (fibResult && candleSeries) {
-            fibResult.levels.forEach(lvl => {
-              const lineWidth: 1 | 2 | 3 | 4 = lvl.isKey ? 2 : 1;
-              const lineStyle = lvl.isExtension
-                ? LineStyle.Dashed
-                : lvl.isKey ? LineStyle.Solid : LineStyle.Dashed;
-              const pl = candleSeries.createPriceLine({
-                price: lvl.price,
-                color: indicators.autoFib ? lvl.color : "rgba(0,0,0,0)",
-                lineStyle,
-                lineWidth,
-                axisLabelVisible: indicators.autoFib,
-                title: indicators.autoFib ? `${lvl.isExtension ? "🎯 " : ""}Fib ${lvl.label}` : "",
-              });
-              autoFibLinesRef.current.push({ pl, ...lvl });
-            });
-          }
 
-          // ── HTF Fibonacci Overlay ──
-          const htfTf = HTF_MAP[timeframe] ?? "1d";
-          try {
-            setHtfFibLoading(true);
-            const htfResp = await fetch(`${API_URL}/api/v1/market/candles/${symbol}?timeframe=${htfTf}&limit=60`);
-            if (isCancelled) return;
-            if (htfResp.ok) {
-              const htfJson = await htfResp.json();
+          if (!compactToolbar) {
+            const htfTf = HTF_MAP[timeframe] ?? "1d";
+            try {
+              setHtfFibLoading(true);
+              const htfResp = await fetch(`${API_URL}/api/v1/market/candles/${symbol}?timeframe=${htfTf}&limit=60`);
               if (isCancelled) return;
-              const htfRaw = htfJson.is_synthetic ? [] : (htfJson.candles ?? []);
-              const htfCandles = htfRaw.map((c: any) => ({
-                time: (c.open_time ? new Date(c.open_time).getTime() / 1000 : (c.time ?? c.timestamp)) as Time,
-                open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
-              }));
-              if (htfCandles.length >= 10) {
-                const htfFib = calculateFibonacciAuto(htfCandles, htfTf);
-                htfFibDataRef.current = htfFib;
-                htfFibLinesRef.current = [];
-                if (htfFib && candleSeries && indicators.autoFib) {
-                  // Only draw HTF key levels (38.2, 50, 61.8, 100, extensions) — dimmer
-                  htfFib.levels
-                    .filter(l => l.isKey)
-                    .forEach(lvl => {
-                      const htfColor = lvl.isExtension
-                        ? lvl.color.replace(/,[\d.]+\)/, ",0.45)")
-                        : lvl.isGolden
-                          ? "rgba(250,204,21,0.35)"
-                          : lvl.color.replace(/,[\d.]+\)/, ",0.30)");
-                      const pl = candleSeries.createPriceLine({
-                        price: lvl.price,
-                        color: htfColor,
-                        lineStyle: LineStyle.LargeDashed,
-                        lineWidth: 1,
-                        axisLabelVisible: true,
-                        title: `HTF ${lvl.isExtension ? "🎯" : ""} Fib ${lvl.label} (${htfTf})`,
-                      });
-                      htfFibLinesRef.current.push({ pl, ...lvl });
-                    });
+              if (htfResp.ok) {
+                const htfJson = await htfResp.json();
+                if (isCancelled) return;
+                const htfRaw = htfJson.is_synthetic ? [] : (htfJson.candles ?? []);
+                const htfCandles = htfRaw.map((c: any) => ({
+                  time: (c.open_time ? new Date(c.open_time).getTime() / 1000 : (c.time ?? c.timestamp)) as Time,
+                  open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
+                }));
+                if (htfCandles.length >= 10) {
+                  htfFibDataRef.current = calculateFibonacciAuto(htfCandles, htfTf);
                 }
               }
-            }
-          } catch (_) {}
-          finally { setHtfFibLoading(false); }
+            } catch (_) {}
+            finally { setHtfFibLoading(false); }
 
-          // ── Confluence Zone Engine ──────────────────────────────────────
-          // After both LTF + HTF Fib are computed, merge overlapping levels.
-          if (indicators.autoFib && candleSeries) {
-            // Clear old confluence lines
-            confluenceLinesRef.current.forEach(entry => {
-              try { candleSeries.removePriceLine(entry.pl); } catch (_) {}
-            });
-            confluenceLinesRef.current = [];
-
+            // Confluence Zone Engine
             const atr = calculateATR(chartData, 14);
-            const zones = buildConfluenceZones(
-              autoFibDataRef.current,
-              htfFibDataRef.current,
-              srLevels,
-              atr,
-            );
-
-            if (zones.length > 0) {
-              zones.slice(0, 8).forEach(zone => {
-                // Draw upper border
-                const plHi = candleSeries.createPriceLine({
-                  price: zone.priceHigh,
-                  color: zone.borderColor,
-                  lineStyle: zone.isMajor ? LineStyle.Solid : LineStyle.Dashed,
-                  lineWidth: zone.isMajor ? 2 : 1,
-                  axisLabelVisible: true,
-                  title: zone.label,
-                });
-                // Draw lower border (invisible label — upper already labels the zone)
-                const plLo = candleSeries.createPriceLine({
-                  price: zone.priceLow,
-                  color: zone.borderColor,
-                  lineStyle: zone.isMajor ? LineStyle.Solid : LineStyle.Dashed,
-                  lineWidth: 1,
-                  axisLabelVisible: false,
-                  title: "",
-                });
-                confluenceLinesRef.current.push({ pl: plHi, zone });
-                confluenceLinesRef.current.push({ pl: plLo, zone });
-
-                // Suppress individual Fib lines that fall inside this major zone
-                // (keeps chart clean — zone label replaces individual labels)
-                if (zone.isMajor) {
-                  autoFibLinesRef.current.forEach(entry => {
-                    if (entry.price >= zone.priceLow && entry.price <= zone.priceHigh) {
-                      try {
-                        entry.pl.applyOptions({ axisLabelVisible: false, title: "" });
-                      } catch (_) {}
-                    }
-                  });
-                  htfFibLinesRef.current.forEach(entry => {
-                    if (entry.price >= zone.priceLow && entry.price <= zone.priceHigh) {
-                      try {
-                        entry.pl.applyOptions({ axisLabelVisible: false, title: "" });
-                      } catch (_) {}
-                    }
-                  });
-                }
-              });
-
-              setConfluenceZones(zones.slice(0, 8));
-            } else {
-              setConfluenceZones([]);
-            }
+            const zones = buildConfluenceZones(autoFibDataRef.current, htfFibDataRef.current, srLevels, atr);
+            setConfluenceZones(zones.slice(0, 8));
+          } else {
+            setConfluenceZones([]);
           }
-          // ────────────────────────────────────────────────────────────────
-
-
-          // ── Restore persistent drawings ──
-          const savedDrawings = loadSavedDrawings(symbol);
-          savedDrawings.forEach(d => {
-            const pl = candleSeries.createPriceLine({
-              price: d.price, color: "#818cf8", lineStyle: LineStyle.Solid,
-              lineWidth: 1, axisLabelVisible: true, title: d.label,
-            });
-            userDrawingsRef.current.push({ pl, price: d.price, label: d.label });
-            setDrawingsCount(c => c + 1);
-          });
         }
 
         if (isCancelled) return;
-        
-        // Notify parent of initial price & Fib context (used by ICTContextPanel)
+
+        // Notify parent of initial price, Fib & ADR context (used by ICTContextPanel)
         if (chartData.length > 0) {
           onContextChangeRef.current?.({
             lastPrice: chartData[chartData.length - 1].close,
             fibData: autoFibDataRef.current,
+            adr: adrRef.current,
           });
         }
 
         // Draw annotations & sync markers
         drawAnnotations(indicators.smcZones);
         syncMarkers();
-        
+
         if (isCancelled) return;
         chart.timeScale().fitContent();
         rsiChart?.timeScale().fitContent();
         macdChart?.timeScale().fitContent();
         drawAnnotations(indicators.smcZones);
 
-        // Resize canvas to container + initial draw of ICT overlay
         if (overlayCanvasRef.current && mainContainerRef.current) {
           overlayCanvasRef.current.width  = mainContainerRef.current.clientWidth;
           overlayCanvasRef.current.height = mainContainerRef.current.clientHeight;
@@ -2012,7 +1930,6 @@ export default function TradingViewChart({
         redrawCanvasOverlay();
 
       } catch (error) {
-
         console.error("Error loading chart:", error);
         if (!isCancelled) setHasError(true);
       } finally {
@@ -2022,14 +1939,13 @@ export default function TradingViewChart({
 
     fillChartData();
     if (autoFetchSMC) fetchSMC(symbol, timeframe);
-    setupWebSocket(symbol, timeframe);
+    // Skip redundant WebSocket connections in MTF Grid compact mode
+    if (!compactToolbar) setupWebSocket(symbol, timeframe);
 
-    // Resize
     const handleResize = () => {
       if (mainContainerRef.current) chart.applyOptions({ width: mainContainerRef.current.clientWidth });
       if (rsiContainerRef.current && rsiChart) rsiChart.applyOptions({ width: rsiContainerRef.current.clientWidth });
       if (macdContainerRef.current && macdChart) macdChart.applyOptions({ width: macdContainerRef.current.clientWidth });
-      // Resize ICT overlay canvas to match container
       if (overlayCanvasRef.current && mainContainerRef.current) {
         overlayCanvasRef.current.width  = mainContainerRef.current.clientWidth;
         overlayCanvasRef.current.height = mainContainerRef.current.clientHeight;
@@ -2039,58 +1955,69 @@ export default function TradingViewChart({
     window.addEventListener("resize", handleResize);
     handleResize();
 
-    // ── Click handler: H-Line & Fibonacci — reads from refs to avoid chart rebuild on mode change ──
+    // ── Click handler: Full Interactive Drawing Suite (H-Line, Trendline, Rect, Fib, Long/Short Pos, Ruler, Text + Magnet) ──
     chart.subscribeClick((param) => {
-      if (drawingModeRef.current === "hline" && param.point) {
-        const price = candleSeries.coordinateToPrice(param.point.y);
-        if (price !== null) {
-          const label = `📏 ${formatPrice(price)}`;
-          const pl = candleSeries.createPriceLine({
-            price, color: "#818cf8", lineStyle: LineStyle.Solid,
-            lineWidth: 1, axisLabelVisible: true, title: label,
-          });
-          const entry = { pl, price, label };
-          userDrawingsRef.current.push(entry);
-          setDrawingsCount(c => c + 1);
-          setDrawingMode("none");
+      const mode = drawingModeRef.current;
+      if (mode === "none" || !param.point) return;
+      const activeSer = getActiveSeries();
+      if (!activeSer) return;
+      const rawPrice = activeSer.coordinateToPrice(param.point.y);
+      if (rawPrice === null) return;
 
-          // Save to localStorage
-          const saved = userDrawingsRef.current.map(d => ({ price: d.price, label: d.label }));
-          saveDrawings(symbol, saved);
-        }
+      const clickTime = typeof param.time === "number"
+        ? param.time
+        : (chartDataRef.current.length ? (chartDataRef.current[chartDataRef.current.length - 1].time as number) : Math.floor(Date.now() / 1000));
+      const price = snapPriceWithMagnet(rawPrice, clickTime, chartDataRef.current, magnetModeRef.current);
+      const pt: AnchorPoint = { time: clickTime, price };
+      const uid = `${mode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      if (mode === "hline") {
+        commitDrawings([...drawingsRef.current, { id: uid, type: "hline", price, color: "#818cf8", label: `─ ${formatPrice(price)}` }]);
+        setDrawingMode("none");
+        return;
       }
 
-      if (drawingModeRef.current === "fibonacci" && param.point) {
-        const price = candleSeries.coordinateToPrice(param.point.y);
-        if (price !== null) {
-          if (!fibAnchorRef.current) {
-            setFibAnchor({ price });
-          } else {
-            // Draw Fibonacci levels between anchor and this price
-            const high = Math.max(fibAnchorRef.current.price, price);
-            const low = Math.min(fibAnchorRef.current.price, price);
-            const range = high - low;
-            const fibLevels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
-            const fibColors = ["#ef4444", "#f59e0b", "#10b981", "#60a5fa", "#a78bfa", "#f59e0b", "#ef4444"];
-            const newFibLines: any[] = [];
-            fibLevels.forEach((lvl, i) => {
-              const fibPrice = high - range * lvl;
-              const pl = candleSeries.createPriceLine({
-                price: fibPrice,
-                color: fibColors[i],
-                lineStyle: LineStyle.Dashed,
-                lineWidth: 1,
-                axisLabelVisible: true,
-                title: `Fib ${(lvl * 100).toFixed(1)}%`,
-              });
-              newFibLines.push(pl);
-            });
-            fibLinesRef.current = newFibLines;
-            setFibAnchor(null);
-            setDrawingMode("none");
-          }
-        }
+      if (mode === "text") {
+        setTextModalPoint(pt);
+        setTextModalInput("");
+        setDrawingMode("none");
+        return;
       }
+
+      // 2-point tools: trendline, rectangle, fibonacci, long_pos, short_pos, ruler
+      const first = pendingAnchorRef.current;
+      if (!first) {
+        setPendingAnchor(pt);
+        previewCursorRef.current = pt;
+        redrawCanvasOverlay();
+        return;
+      }
+
+      let newObj: DrawingObject;
+      if (mode === "trendline") {
+        newObj = { id: uid, type: "trendline", p1: first, p2: pt, color: "#38bdf8" };
+      } else if (mode === "rectangle") {
+        newObj = { id: uid, type: "rectangle", p1: first, p2: pt, color: "#a78bfa" };
+      } else if (mode === "fibonacci") {
+        newObj = { id: uid, type: "fibonacci", p1: first, p2: pt };
+      } else if (mode === "ruler") {
+        newObj = { id: uid, type: "ruler", p1: first, p2: pt };
+      } else {
+        // long_pos or short_pos: p1 = entry, 2nd click = SL (auto-projects 2R TP)
+        const risk = Math.max(Math.abs(first.price - pt.price), first.price * 0.002);
+        const sl = mode === "long_pos" ? Math.min(first.price - risk, pt.price) : Math.max(first.price + risk, pt.price);
+        const tp = mode === "long_pos" ? first.price + Math.abs(first.price - sl) * 2 : first.price - Math.abs(sl - first.price) * 2;
+        const barStep = chartDataRef.current.length >= 2
+          ? Math.max(60, (chartDataRef.current[chartDataRef.current.length - 1].time as number) - (chartDataRef.current[chartDataRef.current.length - 2].time as number))
+          : 3600;
+        const endTime = Math.max(pt.time, first.time + barStep * 12);
+        newObj = { id: uid, type: mode, p1: first, slPrice: sl, tpPrice: tp, endTime };
+      }
+
+      commitDrawings([...drawingsRef.current, newObj]);
+      setPendingAnchor(null);
+      previewCursorRef.current = null;
+      setDrawingMode("none");
     });
 
     return () => {
@@ -2099,17 +2026,14 @@ export default function TradingViewChart({
       if (wsReconnectRef.current) clearTimeout(wsReconnectRef.current);
       if (wsRef.current) wsRef.current.close();
       window.removeEventListener("resize", handleResize);
-      userDrawingsRef.current = [];
-      fibLinesRef.current = [];
       autoFibLinesRef.current = [];
       autoFibDataRef.current = null;
       htfFibLinesRef.current = [];
       confluenceLinesRef.current = [];
       vpLinesRef.current = [];
-
       htfFibDataRef.current = null;
-      setDrawingsCount(0);
-      setFibAnchor(null);
+      setPendingAnchor(null);
+      previewCursorRef.current = null;
       chart.remove();
       rsiChart?.remove();
       macdChart?.remove();
@@ -2119,7 +2043,7 @@ export default function TradingViewChart({
       macdChartRef.current = null;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, data, timeframe, autoFetchSMC, fetchSMC, setupWebSocket]);
+  }, [symbol, data, timeframe, autoFetchSMC, fetchSMC, setupWebSocket, retryTrigger, compactToolbar]);
 
   // ── Sync Chart Style ──
   useEffect(() => {
@@ -2154,105 +2078,108 @@ export default function TradingViewChart({
   return (
     <div className="glass-card" style={{ padding: 0, overflow: "hidden", position: "relative", height: "100%", display: "flex", flexDirection: "row" }}>
 
-      {/* ── Left Sidebar (Tools) ── */}
+      {/* ── Left Sidebar (Full Interactive Drawing Tools + Magnet + Undo/Redo) ── */}
       {!compactToolbar && (
         <div style={{
           width: 48,
           borderRight: "1px solid var(--border)",
-          background: "rgba(0,0,0,0.12)",
+          background: "rgba(0,0,0,0.16)",
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
-          padding: "12px 0",
-          gap: 16,
+          padding: "10px 0",
+          gap: 8,
           flexShrink: 0,
           overflowY: "auto",
         }}>
-          {/* H-Line */}
+          {([
+            { mode: "hline",     icon: "──", title: "Horizontal Line (click 1 point)", color: "#818cf8" },
+            { mode: "trendline", icon: "📈", title: "Trendline (click 2 points)", color: "#38bdf8" },
+            { mode: "rectangle", icon: "🔲", title: "Rectangle / Zone Box (click 2 points)", color: "#a78bfa" },
+            { mode: "fibonacci", icon: "📐", title: "Directional Fibonacci Retracement (click 2 points)", color: "#f59e0b" },
+            { mode: "long_pos",  icon: "🟢", title: "Long Position R:R Box (click Entry → SL)", color: "#10b981" },
+            { mode: "short_pos", icon: "🔴", title: "Short Position R:R Box (click Entry → SL)", color: "#ef4444" },
+            { mode: "ruler",     icon: "📏", title: "Measure Price & Bars Ruler (click 2 points)", color: "#22d3ee" },
+            { mode: "text",      icon: "T",  title: "Text Annotation (click to place)", color: "#facc15" },
+          ] as { mode: DrawingToolMode; icon: string; title: string; color: string }[]).map(t => {
+            const active = drawingMode === t.mode;
+            return (
+              <button
+                key={t.mode}
+                onClick={() => { setDrawingMode(active ? "none" : t.mode); setPendingAnchor(null); previewCursorRef.current = null; }}
+                title={t.title}
+                style={{
+                  width: 32, height: 32, borderRadius: 7, display: "flex", alignItems: "center", justifyContent: "center",
+                  border: `1px solid ${active ? `${t.color}99` : "transparent"}`,
+                  background: active ? `${t.color}22` : "transparent",
+                  color: active ? t.color : "var(--text-muted)",
+                  cursor: "pointer", transition: "all 0.15s", fontSize: t.mode === "text" ? "0.85rem" : "0.9rem", fontWeight: 800,
+                }}
+              >
+                {t.icon}
+              </button>
+            );
+          })}
+
+          <div style={{ width: 24, height: 1, background: "var(--border)", margin: "2px 0" }} />
+
+          {/* Magnet Mode (OHLC Snap) */}
           <button
-            onClick={() => { setDrawingMode(drawingMode === "hline" ? "none" : "hline"); setFibAnchor(null); }}
-            title="Horizontal Line"
+            onClick={() => setMagnetMode(m => !m)}
+            title={magnetMode ? "Magnet ON (snaps to candle OHLC)" : "Magnet OFF — click to enable OHLC snap"}
             style={{
-              width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center",
-              border: `1px solid ${drawingMode === "hline" ? "rgba(129,140,248,0.6)" : "transparent"}`,
-              background: drawingMode === "hline" ? "rgba(129,140,248,0.12)" : "transparent",
-              color: drawingMode === "hline" ? "#818cf8" : "var(--text-muted)",
-              cursor: "pointer", transition: "all 0.15s",
+              width: 32, height: 32, borderRadius: 7, display: "flex", alignItems: "center", justifyContent: "center",
+              border: `1px solid ${magnetMode ? "rgba(56,189,248,0.6)" : "transparent"}`,
+              background: magnetMode ? "rgba(56,189,248,0.16)" : "transparent",
+              color: magnetMode ? "#38bdf8" : "var(--text-muted)",
+              cursor: "pointer", fontSize: "0.85rem",
             }}
           >
-            ──
-          </button>
-          
-          {/* Fibonacci */}
-          <button
-            onClick={() => { setDrawingMode(drawingMode === "fibonacci" ? "none" : "fibonacci"); setFibAnchor(null); }}
-            title="Fibonacci Retracement"
-            style={{
-              width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center",
-              border: `1px solid ${drawingMode === "fibonacci" ? "rgba(245,158,11,0.6)" : "transparent"}`,
-              background: drawingMode === "fibonacci" ? "rgba(245,158,11,0.12)" : "transparent",
-              color: drawingMode === "fibonacci" ? "#f59e0b" : "var(--text-muted)",
-              cursor: "pointer", transition: "all 0.15s",
-            }}
-          >
-            📐
+            🧲
           </button>
 
-          {/* Placeholders for visual completeness */}
+          {/* Undo */}
           <button
-            title="Trendline (Coming Soon)"
-            style={{ width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-muted)", background: "transparent", border: "1px solid transparent", cursor: "not-allowed", opacity: 0.5 }}
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            title="Undo (Ctrl+Z)"
+            style={{
+              width: 32, height: 28, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center",
+              border: "1px solid transparent", background: "transparent",
+              color: undoStack.length > 0 ? "var(--text-secondary)" : "rgba(255,255,255,0.2)",
+              cursor: undoStack.length > 0 ? "pointer" : "not-allowed", fontSize: "0.8rem", fontWeight: 800,
+            }}
           >
-            📉
+            ↩
           </button>
+
+          {/* Redo */}
           <button
-            title="Rectangle (Coming Soon)"
-            style={{ width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-muted)", background: "transparent", border: "1px solid transparent", cursor: "not-allowed", opacity: 0.5 }}
+            onClick={handleRedo}
+            disabled={redoStack.length === 0}
+            title="Redo (Ctrl+Y)"
+            style={{
+              width: 32, height: 28, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center",
+              border: "1px solid transparent", background: "transparent",
+              color: redoStack.length > 0 ? "var(--text-secondary)" : "rgba(255,255,255,0.2)",
+              cursor: redoStack.length > 0 ? "pointer" : "not-allowed", fontSize: "0.8rem", fontWeight: 800,
+            }}
           >
-            🔲
-          </button>
-          <button
-            title="Brush (Coming Soon)"
-            style={{ width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-muted)", background: "transparent", border: "1px solid transparent", cursor: "not-allowed", opacity: 0.5 }}
-          >
-            🖌️
-          </button>
-          <button
-            title="Text (Coming Soon)"
-            style={{ width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-muted)", background: "transparent", border: "1px solid transparent", cursor: "not-allowed", opacity: 0.5 }}
-          >
-            T
+            ↪
           </button>
 
           <div style={{ flexGrow: 1 }} />
 
-          {/* Clear drawings */}
+          {/* Clear all drawings */}
           {drawingsCount > 0 && (
             <button
-              onClick={() => {
-                const activeSeries = seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
-                if (activeSeries) {
-                  userDrawingsRef.current.forEach(d => {
-                    try { activeSeries.removePriceLine(d.pl ?? d); } catch (_) {}
-                  });
-                  userDrawingsRef.current = [];
-                  setDrawingsCount(0);
-                  saveDrawings(symbol, []);
-                }
-                fibLinesRef.current.forEach(pl => {
-                  try {
-                    const activeSer = seriesRef.current || lineSeriesRef.current || areaSeriesRef.current;
-                    activeSer?.removePriceLine(pl);
-                  } catch (_) {}
-                });
-                fibLinesRef.current = [];
-              }}
-              title="Clear all drawings"
+              onClick={() => { commitDrawings([]); setPendingAnchor(null); previewCursorRef.current = null; }}
+              title={`Clear all ${drawingsCount} drawings`}
               style={{
-                width: 32, height: 32, borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center",
+                width: 32, height: 32, borderRadius: 7, display: "flex", alignItems: "center", justifyContent: "center",
                 border: "1px solid rgba(239,68,68,0.4)",
-                background: "rgba(239,68,68,0.08)",
-                color: "rgba(239,68,68,0.8)",
+                background: "rgba(239,68,68,0.1)",
+                color: "#f87171",
                 cursor: "pointer", transition: "all 0.15s",
                 position: "relative",
               }}
@@ -2401,7 +2328,7 @@ export default function TradingViewChart({
               </button>
             )}
 
-          {!compactToolbar && (
+          {!compactToolbar && !hideInternalTimeframes && (
             <>
               <div style={{ width: 1, height: 16, background: "var(--border)", margin: "0 4px" }} />
               {TIMEFRAMES.map((tf) => (
@@ -2453,10 +2380,10 @@ export default function TradingViewChart({
             <div style={{ width: 1, height: 16, background: "var(--border)", margin: "0 4px" }} />
             <span style={{ fontSize: "0.6rem", color: "rgba(100,116,139,0.7)", fontWeight: 700, padding: "1px 5px", border: "1px solid rgba(100,116,139,0.2)", borderRadius: 4, marginRight: 2 }}>🔍 CONTEXT</span>
             {([
-              { key: "ema20",    label: "EMA 20",  color: "rgba(59,130,246,0.9)"  },
-              { key: "ema50",    label: "EMA 50",  color: "rgba(245,158,11,0.9)"  },
-              { key: "ema200",   label: "EMA 200", color: "rgba(236,72,153,0.9)"  },
-              { key: "bollingerBands", label: "BB", color: "rgba(147,51,234,0.9)" },
+              { key: "ema20",    label: `${indConfig.maType} ${indConfig.maFast}`,  color: "rgba(59,130,246,0.9)"  },
+              { key: "ema50",    label: `${indConfig.maType} ${indConfig.maMid}`,   color: "rgba(245,158,11,0.9)"  },
+              { key: "ema200",   label: `${indConfig.maType} ${indConfig.maSlow}`,  color: "rgba(236,72,153,0.9)"  },
+              { key: "bollingerBands", label: `BB(${indConfig.bbPeriod})`, color: "rgba(147,51,234,0.9)" },
               { key: "volume",   label: "VOL",     color: "rgba(38,166,154,0.9)"  },
               { key: "supportResistance", label: "S/R", color: "rgba(34,197,94,0.9)" },
               { key: "smcZones", label: "SMC",     color: "rgba(139,92,246,0.9)"  },
@@ -2476,6 +2403,73 @@ export default function TradingViewChart({
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowIndSettings(v => !v)}
+            title="Customize Indicator Parameters (EMA/SMA, RSI, MACD, Bollinger Bands)"
+            style={{
+              padding: "2px 9px", borderRadius: 6, flexShrink: 0,
+              border: `1px solid ${showIndSettings ? "rgba(99,102,241,0.5)" : "var(--border)"}`,
+              background: showIndSettings ? "rgba(99,102,241,0.16)" : "rgba(255,255,255,0.03)",
+              color: showIndSettings ? "#a5b4fc" : "var(--text-muted)",
+              fontSize: "0.68rem", fontWeight: 700, cursor: "pointer",
+            }}
+          >
+            ⚙️ Params
+          </button>
+        </div>
+      )}
+
+      {/* ── Indicator Parameters Drawer ── */}
+      {!compactToolbar && showIndSettings && (
+        <div style={{
+          padding: "8px 14px", borderBottom: "1px solid var(--border)",
+          background: "rgba(15,23,42,0.85)", display: "flex", alignItems: "center",
+          gap: 12, flexWrap: "wrap", fontSize: "0.68rem", flexShrink: 0,
+        }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <span style={{ color: "var(--text-muted)", fontWeight: 700 }}>MA:</span>
+            {(["EMA", "SMA"] as const).map(t => (
+              <button key={t} onClick={() => { const next = { ...indConfig, maType: t }; setIndConfig(next); saveIndicatorConfig(next); }}
+                style={{ padding: "2px 7px", borderRadius: 4, border: `1px solid ${indConfig.maType === t ? "#3b82f6" : "var(--border)"}`, background: indConfig.maType === t ? "rgba(59,130,246,0.2)" : "transparent", color: indConfig.maType === t ? "#60a5fa" : "var(--text-muted)", fontWeight: 800, cursor: "pointer", fontSize: "0.64rem" }}>
+                {t}
+              </button>
+            ))}
+          </div>
+          {([
+            { k: "maFast", label: "Fast", min: 2, max: 200 },
+            { k: "maMid", label: "Mid", min: 5, max: 300 },
+            { k: "maSlow", label: "Slow", min: 10, max: 500 },
+            { k: "rsiPeriod", label: "RSI", min: 2, max: 100 },
+            { k: "macdFast", label: "MACD F", min: 2, max: 100 },
+            { k: "macdSlow", label: "MACD S", min: 5, max: 200 },
+            { k: "macdSignal", label: "Sig", min: 2, max: 50 },
+            { k: "bbPeriod", label: "BB", min: 5, max: 100 },
+          ] as const).map(({ k, label, min, max }) => (
+            <label key={k} style={{ display: "flex", alignItems: "center", gap: 4, color: "var(--text-muted)" }}>
+              <span>{label}</span>
+              <input
+                type="number"
+                min={min}
+                max={max}
+                value={indConfig[k]}
+                onChange={e => {
+                  const val = Math.max(min, Math.min(max, Number(e.target.value) || min));
+                  const next = { ...indConfig, [k]: val };
+                  setIndConfig(next);
+                  saveIndicatorConfig(next);
+                }}
+                style={{ width: 46, padding: "2px 5px", borderRadius: 4, background: "rgba(0,0,0,0.35)", border: "1px solid var(--border)", color: "#fff", fontFamily: "monospace", fontSize: "0.68rem" }}
+              />
+            </label>
+          ))}
+          <button
+            onClick={() => { setIndConfig(DEFAULT_INDICATOR_CONFIG); saveIndicatorConfig(DEFAULT_INDICATOR_CONFIG); }}
+            style={{ marginLeft: "auto", padding: "2px 8px", borderRadius: 4, border: "1px solid var(--border)", background: "transparent", color: "var(--text-muted)", fontSize: "0.64rem", cursor: "pointer" }}
+          >
+            Reset Default
+          </button>
         </div>
       )}
 
@@ -2558,10 +2552,10 @@ export default function TradingViewChart({
           fontSize: compactToolbar ? "0.6rem" : "0.68rem",
           fontFamily: "'JetBrains Mono', monospace", flexWrap: "wrap", maxWidth: "85%",
         }}>
-          {indicators.ema20 && <span style={{ color: "rgba(59,130,246,1)", fontWeight: 700 }}>EMA 20</span>}
-          {indicators.ema50 && <span style={{ color: "rgba(245,158,11,1)", fontWeight: 700 }}>EMA 50</span>}
-          {indicators.ema200 && <span style={{ color: "rgba(236,72,153,1)", fontWeight: 700 }}>EMA 200</span>}
-          {indicators.bollingerBands && <span style={{ color: "rgba(147,51,234,1)", fontWeight: 700 }}>BB(20,2)</span>}
+          {indicators.ema20 && <span style={{ color: "rgba(59,130,246,1)", fontWeight: 700 }}>{indConfig.maType} {indConfig.maFast}</span>}
+          {indicators.ema50 && <span style={{ color: "rgba(245,158,11,1)", fontWeight: 700 }}>{indConfig.maType} {indConfig.maMid}</span>}
+          {indicators.ema200 && <span style={{ color: "rgba(236,72,153,1)", fontWeight: 700 }}>{indConfig.maType} {indConfig.maSlow}</span>}
+          {indicators.bollingerBands && <span style={{ color: "rgba(147,51,234,1)", fontWeight: 700 }}>BB({indConfig.bbPeriod},{indConfig.bbStdDev})</span>}
           {indicators.vwap && <span style={{ color: "rgba(96,165,250,1)", fontWeight: 700 }}>VWAP</span>}
           {atrValue > 0 && <span style={{ color: "rgba(245,158,11,0.9)", fontWeight: 700 }}>ATR(14) {formatPrice(atrValue)}</span>}
           {indicators.volumeProfile && vpLevels && (
@@ -2634,7 +2628,7 @@ export default function TradingViewChart({
           </div>
         )}
 
-        {/* ── On-Chart Trade Plan (I3) — bottom-left, shown when setup is active ── */}
+        {/* ── On-Chart Trade Plan (I3) — positioned bottom-right to NEVER overlap Bottom Legend ── */}
         {setup && !compactToolbar && (() => {
           const s = setup;
           const entry    = (s.entry_low + s.entry_high) / 2;
@@ -2657,14 +2651,14 @@ export default function TradingViewChart({
 
           return (
             <div style={{
-              position: "absolute", bottom: 36, left: 8, zIndex: 14,
-              background: "rgba(10,14,23,0.88)", backdropFilter: "blur(12px)",
+              position: "absolute", bottom: 36, right: 72, zIndex: 14,
+              background: "rgba(10,14,23,0.9)", backdropFilter: "blur(12px)",
               border: `1px solid ${dirColor}30`,
               borderLeft: `3px solid ${dirColor}`,
               borderRadius: 8, padding: "8px 12px",
               fontFamily: "'JetBrains Mono', monospace", fontSize: "0.68rem",
               pointerEvents: "none", display: "flex", flexDirection: "column", gap: 5,
-              minWidth: 200, maxWidth: 260,
+              minWidth: 200, maxWidth: 250,
             }}>
               {/* Header */}
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 2 }}>
@@ -2725,45 +2719,87 @@ export default function TradingViewChart({
 
         {/* Drawing mode indicator */}
         {drawingMode !== "none" && (
-
-
           <div style={{
-            position: "absolute", top: 8, right: 8, zIndex: 20,
-            background: drawingMode === "fibonacci" ? "rgba(245,158,11,0.15)" : "rgba(129,140,248,0.15)",
-            border: `1px solid ${drawingMode === "fibonacci" ? "rgba(245,158,11,0.4)" : "rgba(129,140,248,0.4)"}`,
-            borderRadius: 8, padding: "6px 12px", fontSize: "0.72rem",
-            color: drawingMode === "fibonacci" ? "#f59e0b" : "#818cf8", fontWeight: 700,
+            position: "absolute", top: 8, right: 72, zIndex: 20,
+            background: "rgba(15,23,42,0.92)",
+            border: "1px solid rgba(129,140,248,0.5)",
+            borderRadius: 8, padding: "6px 12px", fontSize: "0.7rem",
+            color: "#c4b5fd", fontWeight: 700,
           }}>
-            {drawingMode === "fibonacci"
-              ? fibAnchor
-                ? "🎯 Click second point to complete Fibonacci — ESC to cancel"
-                : "📐 Click first point (high or low) — ESC to cancel"
-              : "🎯 Click to place Horizontal Line — ESC to cancel"}
+            {drawingMode === "hline" && "── Click to place Horizontal Line — ESC to cancel"}
+            {drawingMode === "text" && "T Click anywhere on chart to place Text note — ESC to cancel"}
+            {drawingMode === "trendline" && (pendingAnchor ? "📈 Click 2nd point to finish Trendline" : "📈 Click 1st anchor point for Trendline")}
+            {drawingMode === "rectangle" && (pendingAnchor ? "🔲 Click opposite corner to finish Zone Box" : "🔲 Click 1st corner for Zone Box")}
+            {drawingMode === "fibonacci" && (pendingAnchor ? "📐 Click 2nd point (impulse end 0%) — ESC to cancel" : "📐 Click 1st point (swing origin 100%) — ESC to cancel")}
+            {drawingMode === "long_pos" && (pendingAnchor ? "🟢 Click Stop Loss level (auto-projects 2R TP)" : "🟢 Click Entry Price for Long Position R:R")}
+            {drawingMode === "short_pos" && (pendingAnchor ? "🔴 Click Stop Loss level (auto-projects 2R TP)" : "🔴 Click Entry Price for Short Position R:R")}
+            {drawingMode === "ruler" && (pendingAnchor ? "📏 Click 2nd point to measure ΔPrice / Bars" : "📏 Click 1st point to start Ruler")}
+            {magnetMode && <span style={{ marginLeft: 8, color: "#38bdf8" }}>[🧲 OHLC Snap]</span>}
+          </div>
+        )}
+
+        {/* Text Annotation Input Popover */}
+        {textModalPoint && (
+          <div style={{
+            position: "absolute", top: "40%", left: "50%", transform: "translate(-50%, -50%)",
+            zIndex: 30, background: "rgba(15,23,42,0.96)", border: "1px solid rgba(250,204,21,0.5)",
+            borderRadius: 10, padding: 14, display: "flex", flexDirection: "column", gap: 8, minWidth: 260,
+            boxShadow: "0 12px 32px rgba(0,0,0,0.6)",
+          }}>
+            <div style={{ fontSize: "0.72rem", fontWeight: 800, color: "#facc15" }}>📝 Add Chart Note @ {formatPrice(textModalPoint.price)}</div>
+            <input
+              autoFocus
+              value={textModalInput}
+              onChange={e => setTextModalInput(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter" && textModalInput.trim()) {
+                  commitDrawings([...drawingsRef.current, { id: `text-${Date.now()}`, type: "text", p: textModalPoint, text: textModalInput.trim(), color: "#facc15" }]);
+                  setTextModalPoint(null);
+                } else if (e.key === "Escape") {
+                  setTextModalPoint(null);
+                }
+              }}
+              placeholder="e.g. Bearish OB / Liquidity Target"
+              style={{ padding: "6px 10px", borderRadius: 6, background: "rgba(0,0,0,0.4)", border: "1px solid var(--border)", color: "#fff", fontSize: "0.78rem", outline: "none" }}
+            />
+            <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+              <button onClick={() => setTextModalPoint(null)} style={{ padding: "4px 10px", borderRadius: 6, background: "transparent", border: "1px solid var(--border)", color: "var(--text-muted)", fontSize: "0.7rem", cursor: "pointer" }}>Cancel</button>
+              <button onClick={() => {
+                if (textModalInput.trim()) {
+                  commitDrawings([...drawingsRef.current, { id: `text-${Date.now()}`, type: "text", p: textModalPoint, text: textModalInput.trim(), color: "#facc15" }]);
+                }
+                setTextModalPoint(null);
+              }} style={{ padding: "4px 12px", borderRadius: 6, background: "rgba(250,204,21,0.2)", border: "1px solid rgba(250,204,21,0.5)", color: "#facc15", fontSize: "0.7rem", fontWeight: 800, cursor: "pointer" }}>Add</button>
+            </div>
           </div>
         )}
       </div>
 
-      {/* ── RSI Sub-Pane ── */}
-      <div style={{ borderTop: "1px solid var(--border)", position: "relative", display: indicators.rsi ? "block" : "none" }}>
-        <div style={{ position: "absolute", top: 4, left: 12, zIndex: 10, pointerEvents: "none", fontSize: "0.65rem", fontWeight: 700, color: "rgba(245,158,11,0.8)", fontFamily: "'JetBrains Mono', monospace" }}>
-          RSI(14)
+      {/* ── RSI Sub-Pane (not rendered in compactToolbar / MTF Grid) ── */}
+      {!compactToolbar && (
+        <div style={{ borderTop: "1px solid var(--border)", position: "relative", display: indicators.rsi ? "block" : "none" }}>
+          <div style={{ position: "absolute", top: 4, left: 12, zIndex: 10, pointerEvents: "none", fontSize: "0.65rem", fontWeight: 700, color: "rgba(245,158,11,0.8)", fontFamily: "'JetBrains Mono', monospace" }}>
+            RSI({indConfig.rsiPeriod})
+          </div>
+          <div ref={rsiContainerRef} style={{ width: "100%", height: 100 }} />
         </div>
-        <div ref={rsiContainerRef} style={{ width: "100%", height: 100 }} />
-      </div>
+      )}
 
-      {/* ── MACD Sub-Pane ── */}
-      <div style={{ borderTop: "1px solid var(--border)", position: "relative", display: indicators.macd ? "block" : "none" }}>
-        <div style={{
-          position: "absolute", top: 4, left: 12, zIndex: 10, pointerEvents: "none",
-          fontSize: "0.65rem", fontWeight: 700, fontFamily: "'JetBrains Mono', monospace",
-          display: "flex", alignItems: "center", gap: 8,
-        }}>
-          <span style={{ color: "rgba(59,130,246,0.9)" }}>MACD(12,26,9)</span>
-          <span style={{ color: "rgba(239,68,68,0.7)", fontSize: "0.58rem" }}>Signal</span>
-          <span style={{ color: "rgba(100,116,139,0.6)", fontSize: "0.58rem" }}>📡 Signal Generator</span>
+      {/* ── MACD Sub-Pane (not rendered in compactToolbar / MTF Grid) ── */}
+      {!compactToolbar && (
+        <div style={{ borderTop: "1px solid var(--border)", position: "relative", display: indicators.macd ? "block" : "none" }}>
+          <div style={{
+            position: "absolute", top: 4, left: 12, zIndex: 10, pointerEvents: "none",
+            fontSize: "0.65rem", fontWeight: 700, fontFamily: "'JetBrains Mono', monospace",
+            display: "flex", alignItems: "center", gap: 8,
+          }}>
+            <span style={{ color: "rgba(59,130,246,0.9)" }}>MACD({indConfig.macdFast},{indConfig.macdSlow},{indConfig.macdSignal})</span>
+            <span style={{ color: "rgba(239,68,68,0.7)", fontSize: "0.58rem" }}>Signal</span>
+            <span style={{ color: "rgba(100,116,139,0.6)", fontSize: "0.58rem" }}>📡 Signal Generator</span>
+          </div>
+          <div ref={macdContainerRef} style={{ width: "100%", height: 110 }} />
         </div>
-        <div ref={macdContainerRef} style={{ width: "100%", height: 110 }} />
-      </div>
+      )}
 
       {/* ── Loading Overlay ── */}
       {isLoading && (
@@ -2773,7 +2809,7 @@ export default function TradingViewChart({
         </div>
       )}
 
-      {/* ── Error Overlay ── */}
+      {/* ── Error Overlay (working Retry via retryTrigger state!) ── */}
       {hasError && !isLoading && (
         <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12, zIndex: 20, background: "rgba(10,14,23,0.85)", backdropFilter: "blur(4px)" }}>
           <div style={{ fontSize: "2rem" }}>⚠️</div>
@@ -2784,8 +2820,7 @@ export default function TradingViewChart({
             onClick={() => {
               setHasError(false);
               setIsLoading(true);
-              // Re-trigger by toggling a dummy state — the chart effect handles rebuild
-              setTimeframe(tf => tf);
+              setRetryTrigger(n => n + 1);
             }}
             style={{ padding: "9px 22px", borderRadius: 10, border: "1px solid rgba(59,130,246,0.4)", background: "rgba(59,130,246,0.15)", color: "#60a5fa", cursor: "pointer", fontSize: "0.85rem", fontWeight: 700 }}
           >

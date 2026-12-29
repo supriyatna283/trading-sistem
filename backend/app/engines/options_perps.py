@@ -68,7 +68,7 @@ class PerpMetrics:
 class OptionsAnalysisResult:
     # Underlying
     spot_price: float
-    iv_30d: float              # 30-day implied vol estimate
+    iv_30d: Optional[float]     # Live 30d IV (%) from real options market, or None
 
     # Key option contracts
     atm_call: Optional[OptionContract]
@@ -79,10 +79,12 @@ class OptionsAnalysisResult:
     # Perp metrics
     perp: Optional[PerpMetrics] = None
 
-    # Market structure
-    put_call_ratio: float = 1.0
-    max_pain_strike: float = 0.0
-    skew: float = 0.0           # Put-call skew (negative = fear)
+    # Market structure — ONLY populated from live options exchange (Deribit/OKX), never fabricated
+    options_available: bool = False
+    options_source: Optional[str] = None
+    put_call_ratio: Optional[float] = None
+    max_pain_strike: Optional[float] = None
+    skew: Optional[float] = None           # Real 25d put-call IV skew (%)
 
     # Signals
     options_bias: str = "NEUTRAL"
@@ -102,108 +104,93 @@ class OptionsPerpsEngine:
     def analyze(
         self,
         spot_price: float,
-        iv_30d: float,               # Implied volatility (annualized, e.g. 0.65 for 65%)
-        funding_rate_8h: float = 0.01,  # Current 8h funding rate (%)
-        long_short_ratio: float = 1.0,
-        perp_price: float = None,
+        iv_30d: Optional[float] = None,     # Real implied vol (decimal) if live options exist
+        funding_rate_8h: Optional[float] = None,
+        long_short_ratio: Optional[float] = None,
+        perp_price: Optional[float] = None,
         oi_trend: str = "STABLE",
-        expiry_days_list: List[float] = None,
-        strike_pct_range: float = 0.15,   # How far OTM to compute (15%)
+        live_options: Optional[Dict] = None,
     ) -> OptionsAnalysisResult:
         """
-        Full options analysis for a given asset.
-
-        Args:
-            spot_price: Current spot price
-            iv_30d: 30-day implied volatility (annualized, decimal)
-            funding_rate_8h: Current perp funding rate (%)
-            long_short_ratio: Long/Short ratio from exchange
-            perp_price: Perpetual contract price (for basis calc)
-            expiry_days_list: Days to expiry to compute
+        Full options + perpetuals analysis using real market feeds.
+        Never fabricates Max Pain, Put/Call Ratio, or Skew from flat-IV Black-Scholes.
         """
-        if expiry_days_list is None:
-            expiry_days_list = [7, 14, 30]
+        has_live_opt = bool(live_options and live_options.get("available"))
+        opt_source = live_options.get("source") if has_live_opt else None
+        pcr: Optional[float] = live_options.get("put_call_ratio") if has_live_opt else None
+        max_pain: Optional[float] = live_options.get("max_pain") if has_live_opt else None
+        skew: Optional[float] = live_options.get("skew_pct") if has_live_opt else None
+        live_iv_pct: Optional[float] = live_options.get("iv_30d_pct") if has_live_opt else None
 
-        # Compute ATM options for primary expiry (30 days)
-        T_primary = 30 / 365
+        # Only compute Black-Scholes theoretical reference contracts if real IV is available
+        atm_call = None
+        atm_put = None
+        otm_calls: List[OptionContract] = []
+        otm_puts: List[OptionContract] = []
+        sigma = (live_iv_pct / 100.0) if (live_iv_pct and live_iv_pct > 0) else (iv_30d if (iv_30d and iv_30d > 0) else None)
+        if has_live_opt and sigma:
+            T_primary = 30 / 365
+            atm_call = self._price_option(spot_price, spot_price, T_primary, sigma, "CALL")
+            atm_put  = self._price_option(spot_price, spot_price, T_primary, sigma, "PUT")
+            for pct in [0.05, 0.10, 0.15, 0.20]:
+                otm_calls.append(self._price_option(spot_price, spot_price * (1 + pct), T_primary, sigma, "CALL"))
+                otm_puts.append(self._price_option(spot_price, spot_price * (1 - pct), T_primary, sigma, "PUT"))
 
-        atm_call = self._price_option(spot_price, spot_price, T_primary, iv_30d, "CALL")
-        atm_put  = self._price_option(spot_price, spot_price, T_primary, iv_30d, "PUT")
+        # Perp metrics (only score real perp metrics)
+        perp = self._analyze_perp(
+            funding_rate_8h if funding_rate_8h is not None else 0.0,
+            long_short_ratio if long_short_ratio is not None else 1.0,
+            spot_price,
+            perp_price,
+            oi_trend=oi_trend,
+        )
 
-        # OTM options (10 strikes each side)
-        otm_calls = []
-        otm_puts  = []
-        for pct in [0.05, 0.10, 0.15, 0.20]:
-            call_strike = spot_price * (1 + pct)
-            put_strike  = spot_price * (1 - pct)
-            otm_calls.append(self._price_option(spot_price, call_strike, T_primary, iv_30d, "CALL"))
-            otm_puts.append(self._price_option(spot_price, put_strike,  T_primary, iv_30d, "PUT"))
-
-        # Put/Call ratio (proxy: OTM put price vs OTM call price)
-        if otm_calls and otm_puts:
-            avg_put  = sum(o.theoretical_price for o in otm_puts)  / len(otm_puts)
-            avg_call = sum(o.theoretical_price for o in otm_calls) / len(otm_calls)
-            pcr = avg_put / avg_call if avg_call > 0 else 1.0
-        else:
-            pcr = 1.0
-
-        # Skew (25-delta put price minus 25-delta call price as % of spot)
-        skew = 0.0
-        if otm_puts and otm_calls:
-            skew = (otm_puts[1].theoretical_price - otm_calls[1].theoretical_price) / spot_price * 100
-
-        # Max pain: dynamic strike step scaled to asset price tier (works from $100,000 down to $0.00001)
-        if spot_price <= 0:
-            max_pain = 0.0
-        elif spot_price >= 10000:
-            max_pain = float(round(spot_price / 500) * 500)
-        elif spot_price >= 1000:
-            max_pain = float(round(spot_price / 50) * 50)
-        elif spot_price >= 100:
-            max_pain = float(round(spot_price / 5) * 5)
-        elif spot_price >= 10:
-            max_pain = round(round(spot_price / 0.5) * 0.5, 2)
-        elif spot_price >= 1:
-            max_pain = round(round(spot_price / 0.05) * 0.05, 4)
-        else:
-            mag = 10 ** (math.floor(math.log10(spot_price)) - 1)
-            max_pain = round(round(spot_price / mag) * mag, 8)
-
-        # Perp metrics
-        perp = self._analyze_perp(funding_rate_8h, long_short_ratio, spot_price, perp_price, oi_trend=oi_trend)
-
-        # Signals + Bias
+        # Signals + Bias — strictly driven by REAL market data
         signals = []
         bias_score = 0
 
-        if pcr > 1.3:
-            signals.append("🐻 High put/call ratio — market fearful (contrarian bullish?)")
-            bias_score -= 1
-        elif pcr < 0.7:
-            signals.append("🐂 Low put/call ratio — market complacent (caution)")
-            bias_score += 1
+        if has_live_opt:
+            if pcr is not None:
+                if pcr > 1.25:
+                    signals.append(f"🐻 Live Put/Call OI Ratio {pcr:.2f} ({opt_source}) — heavy put hedging (contrarian bullish watch)")
+                    bias_score += 1
+                elif pcr < 0.65:
+                    signals.append(f"🐂 Live Put/Call OI Ratio {pcr:.2f} ({opt_source}) — call-heavy / complacent")
+                    bias_score -= 1
 
-        if skew < -2:
-            signals.append(f"⚠️ Negative skew {skew:.1f}% — tail risk hedging (fear)")
-            bias_score -= 1
-        elif skew > 2:
-            signals.append(f"🚀 Positive skew +{skew:.1f}% — call buying dominant")
-            bias_score += 2
+            if skew is not None:
+                if skew > 3.0:
+                    signals.append(f"⚠️ Put IV Skew +{skew:.1f}% ({opt_source}) — downside protection bid (fear)")
+                    bias_score -= 1
+                elif skew < -3.0:
+                    signals.append(f"🚀 Call IV Skew {skew:.1f}% ({opt_source}) — upside call demand dominant")
+                    bias_score += 1
 
-        if perp:
-            if perp.funding_annualized > 50:
-                signals.append(f"💰 High funding {perp.funding_annualized:.0f}% APR — longs paying, crowded long")
+            if max_pain is not None and spot_price > 0:
+                mp_dist = ((max_pain - spot_price) / spot_price) * 100
+                if abs(mp_dist) >= 1.5:
+                    signals.append(f"🧲 Live Options Max Pain ${max_pain:,.2f} ({mp_dist:+.1f}% vs spot)")
+
+        if funding_rate_8h is not None and perp:
+            if perp.funding_annualized > 35:
+                signals.append(f"💰 High Funding {perp.funding_annualized:.1f}% APR — longs overcrowded (squeeze risk)")
                 bias_score -= 2
-            elif perp.funding_annualized < -20:
-                signals.append(f"💸 Negative funding {perp.funding_annualized:.0f}% APR — shorts paying, crowded short")
+            elif perp.funding_annualized < -15:
+                signals.append(f"💸 Negative Funding {perp.funding_annualized:.1f}% APR — shorts paying (short-squeeze watch)")
                 bias_score += 2
 
-            if perp.long_short_ratio > 2.0:
-                signals.append(f"🔴 Long/Short {perp.long_short_ratio:.1f} — crowded long, caution")
+        if long_short_ratio is not None and perp:
+            if perp.long_short_ratio > 1.6:
+                signals.append(f"🔴 Retail L/S Ratio {perp.long_short_ratio:.2f} — crowded long (contrarian caution)")
                 bias_score -= 1
-            elif perp.long_short_ratio < 0.5:
-                signals.append(f"🟢 Long/Short {perp.long_short_ratio:.1f} — crowded short, contrarian buy")
+            elif perp.long_short_ratio < 0.7:
+                signals.append(f"🟢 Retail L/S Ratio {perp.long_short_ratio:.2f} — crowded short (contrarian bullish)")
                 bias_score += 1
+
+        if oi_trend == "RISING":
+            signals.append("📈 Open Interest rising — fresh leveraged participation entering")
+        elif oi_trend == "FALLING":
+            signals.append("📉 Open Interest falling — position unwinding / deleveraging")
 
         # Bias
         if bias_score >= 2:
@@ -217,15 +204,17 @@ class OptionsPerpsEngine:
 
         return OptionsAnalysisResult(
             spot_price=spot_price,
-            iv_30d=iv_30d * 100,
+            iv_30d=round(live_iv_pct, 2) if live_iv_pct is not None else None,
             atm_call=atm_call,
             atm_put=atm_put,
             otm_calls=otm_calls,
             otm_puts=otm_puts,
             perp=perp,
-            put_call_ratio=round(pcr, 3),
-            max_pain_strike=max_pain,
-            skew=round(skew, 3),
+            options_available=has_live_opt,
+            options_source=opt_source,
+            put_call_ratio=round(pcr, 3) if pcr is not None else None,
+            max_pain_strike=round(max_pain, 4) if max_pain is not None else None,
+            skew=round(skew, 2) if skew is not None else None,
             options_bias=options_bias,
             signals=signals,
             confluence_score=cscore,
