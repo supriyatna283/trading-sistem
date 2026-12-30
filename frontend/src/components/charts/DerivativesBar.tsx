@@ -121,10 +121,27 @@ export default function DerivativesBar({ symbol }: Props) {
   const frLabel = fr === null ? "—" : `${fr > 0 ? "+" : ""}${fr.toFixed(4)}%`;
   const frBias = fr === null ? "" : fr > 0.01 ? "⬆ Long-biased" : fr < -0.01 ? "⬇ Short-biased" : "➡ Neutral";
 
-  const oiChgColor = (data.openInterestChange ?? 0) >= 0 ? "#22c55e" : "#ef4444";
+  const oiChg = data.openInterestChange;
+  const oiChgColor = (oiChg ?? 0) >= 0 ? "#22c55e" : "#ef4444";
   const basis = data.markPrice && data.indexPrice
     ? ((data.markPrice - data.indexPrice) / data.indexPrice) * 100
     : null;
+
+  // Synthesize institutional perpetual positioning verdict (FR + OI Delta + L/S Ratio)
+  let derivVerdict: { label: string; color: string; tip: string } | null = null;
+  if (fr !== null || oiChg !== null) {
+    if ((fr !== null && fr <= -0.015) && (oiChg ?? 0) >= 0) {
+      derivVerdict = { label: "🔥 Short Squeeze Fuel", color: "#22c55e", tip: "Negative funding + steady/rising OI: aggressive shorts paying longs, prime short-squeeze fuel" };
+    } else if ((fr !== null && fr >= 0.05) || ((data.longRatio ?? 50) >= 68 && (fr ?? 0) > 0.02)) {
+      derivVerdict = { label: "⚠️ Crowded Longs", color: "#f59e0b", tip: "High positive funding / heavy retail long skew — elevated long-liquidation squeeze risk" };
+    } else if ((oiChg ?? 0) >= 0.4 && (fr === null || Math.abs(fr) < 0.04)) {
+      derivVerdict = { label: "📈 Fresh OI Inflow", color: "#38bdf8", tip: "Open Interest expanding without extreme funding — healthy institutional participation" };
+    } else if ((oiChg ?? 0) <= -0.5) {
+      derivVerdict = { label: "📉 OI De-leveraging", color: "#94a3b8", tip: "Open Interest contracting — position closing / liquidation flush underway" };
+    } else {
+      derivVerdict = { label: "⚖️ Balanced Perps", color: "#94a3b8", tip: "Funding rate and Open Interest are in equilibrium" };
+    }
+  }
 
   return (
     <div style={barStyle}>
@@ -171,11 +188,28 @@ export default function DerivativesBar({ symbol }: Props) {
 
       {/* Basis */}
       {basis !== null && (
-        <Chip label="Basis" title="Mark Price vs Index Price spread">
-          <span style={{ color: basis >= 0 ? "#22c55e" : "#ef4444", fontWeight: 700 }}>
-            {basis >= 0 ? "+" : ""}{basis.toFixed(4)}%
-          </span>
-        </Chip>
+        <>
+          <Chip label="Basis" title="Mark Price vs Index Price spread">
+            <span style={{ color: basis >= 0 ? "#22c55e" : "#ef4444", fontWeight: 700 }}>
+              {basis >= 0 ? "+" : ""}{basis.toFixed(4)}%
+            </span>
+          </Chip>
+          <Sep />
+        </>
+      )}
+
+      {/* Synthesized Positioning Regime */}
+      {derivVerdict && (
+        <span
+          title={derivVerdict.tip}
+          style={{
+            fontSize: "0.66rem", fontWeight: 800, color: derivVerdict.color,
+            background: `${derivVerdict.color}14`, border: `1px solid ${derivVerdict.color}38`,
+            padding: "2px 8px", borderRadius: 5, cursor: "help",
+          }}
+        >
+          {derivVerdict.label}
+        </span>
       )}
 
       {data.source && data.source !== "none" && (

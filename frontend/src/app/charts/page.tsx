@@ -64,7 +64,16 @@ function ChartsPageContent() {
   const [searchInput, setSearchInput] = useState("");
   const [allSymbols, setAllSymbols] = useState<string[]>([]);
   const [selectedSetup, setSelectedSetup] = useState<SetupOverlay | null>(null);
-  const [chartContext, setChartContext] = useState<{ lastPrice: number | null; fibData: any; adr?: number }>({
+  const [chartContext, setChartContext] = useState<{
+    lastPrice: number | null;
+    fibData: any;
+    adr?: number;
+    atr?: number;
+    vpLevels?: { poc: number; vah: number; val: number } | null;
+    confluenceZones?: any[];
+    smcSummary?: any;
+    pattern?: any;
+  }>({
     lastPrice: null,
     fibData: null,
     adr: undefined,
@@ -85,7 +94,7 @@ function ChartsPageContent() {
   const [showAIPanel, setShowAIPanel] = useState(initAi);
   const [showScreener, setShowScreener] = useState(false); // Do not auto-block chart on page load
   const [showNotes, setShowNotes] = useState(false);
-  const [showICT,   setShowICT]   = useState(false);  // ICT Context Panel
+  const [showICT,   setShowICT]   = useState(true);   // Live ICT & Quant Intelligence Panel open by default
   // FIX #9: Live prices for watchlist
   const [watchlistPrices, setWatchlistPrices] = useState<Record<string, { price: number; chg: number }>>({});
   const pageRef = useRef<HTMLDivElement>(null);
@@ -619,7 +628,7 @@ function ChartsPageContent() {
           {/* ICT Context Panel — collapsible right sidebar */}
           {showICT && !isMTFGrid && (
             <div style={{
-              width: 240, flexShrink: 0,
+              width: 256, flexShrink: 0,
               display: "flex", flexDirection: "column", gap: 8,
               overflowY: "auto", padding: "0 0 8px",
             }}>
@@ -628,6 +637,12 @@ function ChartsPageContent() {
                 currentPrice={chartContext.lastPrice ?? watchlistPrices[selectedSymbol]?.price ?? null}
                 fibData={chartContext.fibData}
                 adr={chartContext.adr}
+                atr={chartContext.atr}
+                vpLevels={chartContext.vpLevels}
+                confluenceZones={chartContext.confluenceZones}
+                smcSummary={chartContext.smcSummary}
+                pattern={chartContext.pattern}
+                onOpenAI={() => setShowAIPanel(true)}
               />
             </div>
           )}

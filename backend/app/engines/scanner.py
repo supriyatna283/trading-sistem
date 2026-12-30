@@ -28,8 +28,9 @@ from app.engines.market_intel import MarketIntelEngine
 from app.engines.liquidity_sweep import LiquiditySweepEngine
 from app.engines.fvg_breaker import FVGBreakerEngine
 from app.engines.pd_zones import PDZoneEngine
+from app.engines.volume_profile import VolumeProfileEngine
 from app.engines.setup_generator import calculate_trade_levels, _estimate_atr
-from app.utils.indicators import calculate_rsi
+from app.utils.indicators import calculate_rsi, calculate_adx
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ class MarketScanner:
         self.sweep_engine = LiquiditySweepEngine()
         self.fvg_engine = FVGBreakerEngine()
         self.pd_engine = PDZoneEngine()
+        self.vp_engine = VolumeProfileEngine()
 
     async def scan(
         self, symbols: List[str] = None, use_sample: bool = False, entry_tf: str = "1h"
@@ -210,6 +212,16 @@ class MarketScanner:
         pd_res = self.pd_engine.analyze(htf_df_for_pd, latest_price, htf_label=htf_key.upper())
         sweep_res = self.sweep_engine.analyze(entry_df)
         fvg_res = self.fvg_engine.analyze(entry_df)
+        vp_res = self.vp_engine.analyze(entry_df)
+        adx_val = calculate_adx(entry_df)
+        vp_position = "UNKNOWN"
+        if vp_res is not None:
+            if latest_price <= vp_res.val_price:
+                vp_position = "BELOW_VAL"
+            elif latest_price >= vp_res.vah_price:
+                vp_position = "ABOVE_VAH"
+            else:
+                vp_position = "INSIDE_VA"
 
         # ---- Market Intelligence (V4 — Fast Zero-Stall Lookup) ----
         # Market cap is already batch-cached in _fetch_macro_context (0ms lookup)
@@ -493,7 +505,23 @@ class MarketScanner:
             hard_rejected = True
             rejection_reasons.append("Sideways / No directional bias")
 
-        if signal_score < 35:
+        # Propagate institutional ConfluenceEngine hard vetoes (HTF 1D vs 4H conflict, ADX < 18 chop, high-impact news, extreme funding)
+        conf_gates = conf.details.get("quality_gates", {}) if isinstance(conf.details, dict) else {}
+        if conf_gates.get("htf_no_conflict") is False:
+            hard_rejected = True
+            rejection_reasons.append("HTF 1D vs 4H Conflict")
+        if conf_gates.get("news_clear") is False:
+            hard_rejected = True
+            rejection_reasons.append("High-Impact News Window")
+        has_recent_confirmed_sw = bool(latest_sw and latest_sw.get("is_confirmed") and latest_sw.get("sweep_bar_idx", 0) >= 55)
+        if adx_val is not None and adx_val < 18.0 and not has_recent_confirmed_sw:
+            hard_rejected = True
+            rejection_reasons.append(f"Chop/Ranging (ADX {adx_val:.1f} < 18)")
+        if conf_gates.get("funding_safe") is False:
+            hard_rejected = True
+            rejection_reasons.append("Extreme Funding Squeeze Risk")
+
+        if signal_score < 42:
             hard_rejected = True
             rejection_reasons.append("Low confluence")
 
@@ -548,6 +576,10 @@ class MarketScanner:
             ict_badges.append(f"{len(unmitigated_obs)} OB")
         if has_bos:
             ict_badges.append("BOS/CHoCH")
+        if trade_dir == "BUY" and vp_position == "BELOW_VAL":
+            ict_badges.append("Below VAL")
+        elif trade_dir == "SELL" and vp_position == "ABOVE_VAH":
+            ict_badges.append("Above VAH")
 
         # Ensure actionable directional pairs (score >= 48 & not rejected) always have a validated Trade Plan
         if setup_dict is None and trade_dir in ("BUY", "SELL") and not hard_rejected and signal_score >= 48:
@@ -622,6 +654,8 @@ class MarketScanner:
             "ict_badges": ict_badges,
             "pd_zone": pd_res.zone,
             "in_ote": pd_res.is_in_ote,
+            "adx": round(adx_val, 1) if adx_val is not None else None,
+            "vp_position": vp_position,
             "setup": setup_dict,
             "rsi_1h": rsi_1h,
             "rsi_4h": rsi_4h,

@@ -516,44 +516,50 @@ def calculate_fibonacci(df: pd.DataFrame, lookback: int = 50) -> Dict[str, Any]:
         lows = window["low"].astype(float).values
         closes = window["close"].astype(float).values
 
-        swing_high = float(np.max(highs))
-        swing_low = float(np.min(lows))
+        sh_idx = int(np.argmax(highs))
+        sl_idx = int(np.argmin(lows))
+        swing_high = float(highs[sh_idx])
+        swing_low = float(lows[sl_idx])
         last_close = float(closes[-1])
 
         if swing_high <= swing_low:
             return empty_result
 
         fib_range = swing_high - swing_low
-
-        # Determine trend direction: last close above/below midpoint
         midpoint = (swing_high + swing_low) / 2
-        if last_close >= midpoint:
-            direction = "UP"
-        else:
-            direction = "DOWN"
 
-        # Retracement levels (from swing_low up to swing_high for UP trend)
+        # CRITICAL FIX: Impulse direction comes from CHRONOLOGICAL order of swing low vs swing high,
+        # NOT `last_close >= midpoint` (which inverted Fib levels whenever an UP leg pulled back > 50% into OTE 0.618-0.786!).
+        if sh_idx > sl_idx:
+            direction = "UP"      # Low formed first, then High -> bullish impulse pulling back
+        elif sl_idx > sh_idx:
+            direction = "DOWN"    # High formed first, then Low -> bearish impulse bouncing
+        else:
+            direction = "UP" if last_close >= midpoint else "DOWN"
+
         RETRACEMENT_RATIOS = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0]
         EXTENSION_RATIOS = [1.272, 1.618, 2.618]
 
         if direction == "UP":
-            # Price moving UP: retracement pulls back from high toward low
+            # Bullish impulse (swing_low -> swing_high): retracement pulls back DOWN from swing_high
             retracement_levels = {
                 str(r): round(swing_high - r * fib_range, 6) for r in RETRACEMENT_RATIOS
             }
             extension_levels = {
                 str(r): round(swing_low + r * fib_range, 6) for r in EXTENSION_RATIOS
             }
+            retrace_ratio = (swing_high - last_close) / fib_range
         else:
-            # Price moving DOWN: retracement bounces from low back toward high
+            # Bearish impulse (swing_high -> swing_low): retracement bounces UP from swing_low
             retracement_levels = {
                 str(r): round(swing_low + r * fib_range, 6) for r in RETRACEMENT_RATIOS
             }
             extension_levels = {
                 str(r): round(swing_high - r * fib_range, 6) for r in EXTENSION_RATIOS
             }
+            retrace_ratio = (last_close - swing_low) / fib_range
 
-        # Determine which zone price is currently in
+        # Determine exact bracket & semantic institutional zone_type
         price_zone = "unknown"
         sorted_levels = sorted(retracement_levels.items(), key=lambda x: float(x[0]))
         for i in range(len(sorted_levels) - 1):
@@ -565,8 +571,19 @@ def calculate_fibonacci(df: pd.DataFrame, lookback: int = 50) -> Dict[str, Any]:
                 price_zone = f"{sorted_levels[i][0]}-{sorted_levels[i+1][0]}"
                 break
 
-        # Find nearest key Fibonacci level (0.382, 0.5, 0.618)
-        KEY_LEVELS = ["0.382", "0.5", "0.618"]
+        if 0.58 <= retrace_ratio <= 0.79:
+            zone_type = "GOLDEN_POCKET"      # ICT OTE / Golden Pocket (0.618 - 0.786)
+        elif 0.35 <= retrace_ratio < 0.58:
+            zone_type = "RETRACEMENT"        # Standard 0.382 - 0.50 pullback
+        elif 0.79 < retrace_ratio <= 1.0:
+            zone_type = "DEEP_RETRACEMENT"   # Deep discount/premium near swing origin
+        elif retrace_ratio < 0.0:
+            zone_type = "EXTENSION"          # Breakout beyond impulse extreme
+        else:
+            zone_type = "SHALLOW_PULLBACK"
+
+        # Find nearest key Fibonacci level (0.382, 0.5, 0.618, 0.786)
+        KEY_LEVELS = ["0.382", "0.5", "0.618", "0.786"]
         nearest_level = None
         nearest_dist = float("inf")
         for lv in KEY_LEVELS:
@@ -586,6 +603,8 @@ def calculate_fibonacci(df: pd.DataFrame, lookback: int = 50) -> Dict[str, Any]:
             "retracement_levels": retracement_levels,
             "extension_levels": extension_levels,
             "price_zone": price_zone,
+            "zone_type": zone_type,
+            "retrace_ratio": round(float(retrace_ratio), 4),
             "is_near_key_level": is_near_key,
             "nearest_level": nearest_level,
             "nearest_distance_pct": round(nearest_dist, 3) if nearest_level else None,

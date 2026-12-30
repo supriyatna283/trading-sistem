@@ -116,11 +116,26 @@ interface Props {
   isSynthetic?: boolean;
   /** Notify parent when timeframe changes via internal chart toolbar */
   onTimeframeChange?: (tf: string) => void;
-  /** Notify parent of live price + AutoFib + ADR state (for ICTContextPanel) */
+  /** Notify parent of live price + AutoFib + ADR + Volume Profile + Confluence + SMC state (for ICTContextPanel) */
   onContextChange?: (ctx: {
     lastPrice: number | null;
     fibData: ReturnType<typeof calculateFibonacciAuto>;
     adr?: number;
+    atr?: number;
+    vpLevels?: { poc: number; vah: number; val: number } | null;
+    confluenceZones?: ConfluenceZone[];
+    smcSummary?: {
+      bullOBs: number;
+      bearOBs: number;
+      bullFVGs: number;
+      bearFVGs: number;
+      sweptPools: number;
+      lastStructure: string | null;
+    };
+    pattern?: {
+      candle: string | null;
+      divergence: string | null;
+    };
   }) => void;
 }
 
@@ -283,11 +298,16 @@ function calculateFibonacciAuto(
   ];
 
   const levels = RATIOS.map(({ r, label, color, isKey, isExtension, isGolden }) => {
-    // UP:   0% = swingLow, 100% = swingHigh; r>1 → extension above swingHigh.
-    // DOWN: 0% = swingHigh, 100% = swingLow; r>1 → extension below swingLow.
-    const price = direction === "UP"
-      ? swingLow  + r * range
-      : swingHigh - r * range;
+    // CRITICAL FIX:
+    // UP impulse (swingLow -> swingHigh):
+    //   - Retracements (0 <= r <= 1) pull back DOWN from swingHigh (0% = swingHigh, 61.8%-78.6% = Discount OTE, 100% = swingLow).
+    //   - Extensions (r > 1) project targets ABOVE swingHigh (swingLow + r * range).
+    // DOWN impulse (swingHigh -> swingLow):
+    //   - Retracements (0 <= r <= 1) bounce UP from swingLow (0% = swingLow, 61.8%-78.6% = Premium OTE, 100% = swingHigh).
+    //   - Extensions (r > 1) project targets BELOW swingLow (swingHigh - r * range).
+    const price = isExtension
+      ? (direction === "UP" ? swingLow + r * range : swingHigh - r * range)
+      : (direction === "UP" ? swingHigh - r * range : swingLow + r * range);
     return { ratio: r, price, label, color, isKey, isExtension, isGolden };
   });
 
@@ -313,7 +333,7 @@ export interface ConfluenceLevel {
   price: number;
   label: string;
   weight: number;
-  source: "ltf_fib_key" | "ltf_fib" | "htf_fib_key" | "htf_fib" | "support" | "resistance";
+  source: "ltf_fib_key" | "ltf_fib" | "htf_fib_key" | "htf_fib" | "support" | "resistance" | "ob" | "fvg" | "vp";
 }
 
 export interface ConfluenceZone {
@@ -333,19 +353,22 @@ function buildConfluenceZones(
   htfFib: ReturnType<typeof calculateFibonacciAuto>,
   srLevels: { supports: number[]; resistances: number[] },
   atr: number,
+  obs: OrderBlockOverlay[] = [],
+  fvgs: FVGOverlay[] = [],
+  vp: { poc: number; vah: number; val: number } | null = null,
 ): ConfluenceZone[] {
   const threshold = atr * 0.30;  // cluster radius
   if (threshold <= 0) return [];
 
-  // ── Collect all candidate levels ──
+  // ── Collect all 6 institutional candidate level sources ──
   const candidates: ConfluenceLevel[] = [];
 
   ltfFib?.levels.forEach(l => {
-    if (!l.isExtension) {
+    if (!l.isExtension && l.ratio > 0 && l.ratio < 1) {
       candidates.push({
         price: l.price,
         label: `Fib ${l.label}`,
-        weight: l.isKey ? 2 : 1,
+        weight: l.isGolden ? 2.5 : l.isKey ? 2 : 1,
         source: l.isKey ? "ltf_fib_key" : "ltf_fib",
       });
     }
@@ -368,6 +391,41 @@ function buildConfluenceZones(
   srLevels.resistances.slice(0, 5).forEach(p => {
     candidates.push({ price: p, label: "Resistance", weight: 2, source: "resistance" });
   });
+
+  // Active Unmitigated SMC Order Blocks
+  obs
+    .filter(o => !o.mitigated && o.status !== "INVALIDATED")
+    .slice(0, 6)
+    .forEach(o => {
+      const mid = (o.low + o.high) / 2;
+      candidates.push({
+        price: mid,
+        label: `${o.type === "BULLISH" ? "Bull" : "Bear"} OB`,
+        weight: 2.5,
+        source: "ob",
+      });
+    });
+
+  // Active Unfilled SMC Fair Value Gaps (CE midpoint)
+  fvgs
+    .filter(f => f.status !== "FILLED" && (f.fill_pct ?? 0) < 95)
+    .slice(0, 6)
+    .forEach(f => {
+      const ce = f.midpoint ?? (f.low + f.high) / 2;
+      candidates.push({
+        price: ce,
+        label: `${f.type === "BULLISH" ? "Bull" : "Bear"} FVG`,
+        weight: 2,
+        source: "fvg",
+      });
+    });
+
+  // Volume Profile (POC, VAH, VAL)
+  if (vp) {
+    if (vp.poc > 0) candidates.push({ price: vp.poc, label: "VP POC", weight: 2.5, source: "vp" });
+    if (vp.vah > 0) candidates.push({ price: vp.vah, label: "VP VAH", weight: 1.5, source: "vp" });
+    if (vp.val > 0) candidates.push({ price: vp.val, label: "VP VAL", weight: 1.5, source: "vp" });
+  }
 
   if (candidates.length === 0) return [];
 
@@ -701,6 +759,63 @@ export default function TradingViewChart({
   effectiveFVGsRef.current = effectiveFVGs;
   indicatorsRef.current    = indicators;
   timeframeRef.current     = timeframe;
+
+  // Live context snapshot ref so fast WS ticks never wipe out SMC/VP/Confluence telemetry
+  const liveCtxRef = useRef<{
+    atr: number;
+    vpLevels: { poc: number; vah: number; val: number } | null;
+    confluenceZones: ConfluenceZone[];
+    smcSummary: { bullOBs: number; bearOBs: number; bullFVGs: number; bearFVGs: number; sweptPools: number; lastStructure: string | null };
+    pattern: { candle: string | null; divergence: string | null };
+  }>({
+    atr: 0,
+    vpLevels: null,
+    confluenceZones: [],
+    smcSummary: { bullOBs: 0, bearOBs: 0, bullFVGs: 0, bearFVGs: 0, sweptPools: 0, lastStructure: null },
+    pattern: { candle: null, divergence: null },
+  });
+
+  // Reactively rebuild 6-source Confluence Zones whenever SR, SMC, VP, or ATR finishes loading
+  useEffect(() => {
+    if (compactToolbar) return;
+    const zones = atrValue > 0
+      ? buildConfluenceZones(autoFibDataRef.current, htfFibDataRef.current, srLevels, atrValue, effectiveOBs, effectiveFVGs, vpLevels).slice(0, 8)
+      : [];
+    setConfluenceZones(zones);
+
+    const unmitOBs = effectiveOBs.filter(o => !o.mitigated && o.status !== "INVALIDATED");
+    const unfillFVGs = effectiveFVGs.filter(f => f.status !== "FILLED" && (f.fill_pct ?? 0) < 95);
+    const lastStruct = effectiveMarkers.length > 0 ? effectiveMarkers[effectiveMarkers.length - 1].label : null;
+    const candleStr = smcPattern.candle?.pattern
+      ? `${smcPattern.candle.bullish ? "Bullish" : "Bearish"} ${smcPattern.candle.pattern.replace("_", " ")}`
+      : null;
+    const divStr = smcPattern.divergence?.type && smcPattern.divergence.type !== "none"
+      ? `${smcPattern.divergence.type} divergence`
+      : null;
+
+    const smcSummary = {
+      bullOBs: unmitOBs.filter(o => o.type === "BULLISH").length,
+      bearOBs: unmitOBs.filter(o => o.type === "BEARISH").length,
+      bullFVGs: unfillFVGs.filter(f => f.type === "BULLISH").length,
+      bearFVGs: unfillFVGs.filter(f => f.type === "BEARISH").length,
+      sweptPools: smcLiquidity.filter(l => l.swept).length,
+      lastStructure: lastStruct,
+    };
+    const pattern = { candle: candleStr, divergence: divStr };
+
+    liveCtxRef.current = { atr: atrValue, vpLevels, confluenceZones: zones, smcSummary, pattern };
+    const latestClose = chartDataRef.current.length > 0
+      ? chartDataRef.current[chartDataRef.current.length - 1].close
+      : null;
+    if (latestClose !== null) {
+      onContextChangeRef.current?.({
+        lastPrice: latestClose,
+        fibData: autoFibDataRef.current,
+        adr: adrRef.current,
+        ...liveCtxRef.current,
+      });
+    }
+  }, [compactToolbar, srLevels, effectiveOBs, effectiveFVGs, effectiveMarkers, smcLiquidity, smcPattern, vpLevels, atrValue, htfFibLoading]);
 
   // ── Fetch SMC ──
   const fetchSMC = useCallback(async (sym: string, tf: string) => {
@@ -1460,6 +1575,7 @@ export default function TradingViewChart({
               lastPrice: tick.close,
               fibData: autoFibDataRef.current,
               adr: adrRef.current,
+              ...liveCtxRef.current,
             });
           } catch (e) { console.warn("WS message parse error:", e); }
         };
@@ -1893,10 +2009,19 @@ export default function TradingViewChart({
             } catch (_) {}
             finally { setHtfFibLoading(false); }
 
-            // Confluence Zone Engine
+            // Confluence Zone Engine (6-source institutional clustering)
             const atr = calculateATR(chartData, 14);
-            const zones = buildConfluenceZones(autoFibDataRef.current, htfFibDataRef.current, srLevels, atr);
-            setConfluenceZones(zones.slice(0, 8));
+            const zones = buildConfluenceZones(
+              autoFibDataRef.current,
+              htfFibDataRef.current,
+              srLevels,
+              atr,
+              effectiveOBsRef.current,
+              effectiveFVGsRef.current,
+              vp,
+            ).slice(0, 8);
+            setConfluenceZones(zones);
+            liveCtxRef.current = { ...liveCtxRef.current, atr, vpLevels: vp, confluenceZones: zones };
           } else {
             setConfluenceZones([]);
           }
@@ -1910,6 +2035,7 @@ export default function TradingViewChart({
             lastPrice: chartData[chartData.length - 1].close,
             fibData: autoFibDataRef.current,
             adr: adrRef.current,
+            ...liveCtxRef.current,
           });
         }
 

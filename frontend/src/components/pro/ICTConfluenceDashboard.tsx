@@ -128,6 +128,8 @@ interface FullAnalysisData {
     breakdown: Record<string, number>;
     smt?: { is_divergent: boolean; type: string; description: string };
     volume_profile?: { poc_price: number; vah_price: number; val_price: number; position?: string };
+    wyckoff?: { schematic: string; phase: string; phase_confidence: number; signal: string; spring_detected: boolean; utad_detected: boolean; effect_projection: number };
+    volatility?: { vol_regime: string; expected_daily_move_pct: number; atr_equivalent: number };
   };
 }
 
@@ -178,8 +180,8 @@ function Section({ title, icon, color, children }: { title: string; icon: string
 
 // ── Score breakdown bar ───────────────────────────────────────────────────
 function ScoreBreakdown({ breakdown, maxPer }: { breakdown: Record<string, number>; maxPer: Record<string, number> }) {
-  const labels: Record<string, string> = { pd_zone: "P/D Zone", sweep: "Sweep", ob: "OB", killzone: "Killzone", structure: "Structure", mm_flow: "MM Flow", smt: "SMT Div", vp: "Vol Profile" };
-  const colors: Record<string, string> = { pd_zone: "#6366f1", sweep: "#ef4444", ob: "#f59e0b", killzone: "#10b981", structure: "#ec4899", mm_flow: "#38bdf8", smt: "#a78bfa", vp: "#14b8a6" };
+  const labels: Record<string, string> = { pd_zone: "P/D Zone", sweep: "Sweep", ob: "OB", killzone: "Killzone", structure: "Structure", mm_flow: "MM Flow", smt: "SMT Div", vp: "Vol Profile", wyckoff: "Wyckoff" };
+  const colors: Record<string, string> = { pd_zone: "#6366f1", sweep: "#ef4444", ob: "#f59e0b", killzone: "#10b981", structure: "#ec4899", mm_flow: "#38bdf8", smt: "#a78bfa", vp: "#14b8a6", wyckoff: "#8b5cf6" };
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       {Object.entries(breakdown).map(([k, v]) => {
@@ -527,13 +529,27 @@ export function ICTConfluenceDashboard({
               {data.confluence.funding_rate != null && (
                 <Pill label={`FR ${(data.confluence.funding_rate * 100).toFixed(4)}%`} color={Math.abs(data.confluence.funding_rate) > 0.0008 ? "#ef4444" : "#94a3b8"} size="xs" />
               )}
+              {data.confluence.wyckoff && data.confluence.wyckoff.schematic !== "NONE" && (
+                <Pill
+                  label={`Wyckoff ${data.confluence.wyckoff.schematic.slice(0, 4)} Ph.${data.confluence.wyckoff.phase}${data.confluence.wyckoff.spring_detected ? " · SPRING" : data.confluence.wyckoff.utad_detected ? " · UTAD" : ""}`}
+                  color={data.confluence.wyckoff.schematic === "ACCUMULATION" ? "#10b981" : "#ef4444"}
+                  size="xs"
+                />
+              )}
+              {data.confluence.volatility && (
+                <Pill
+                  label={`Vol ${data.confluence.volatility.vol_regime} (±${data.confluence.volatility.expected_daily_move_pct.toFixed(1)}%/d)`}
+                  color={data.confluence.volatility.vol_regime === "EXTREME" ? "#ef4444" : data.confluence.volatility.vol_regime === "HIGH" ? "#f59e0b" : "#38bdf8"}
+                  size="xs"
+                />
+              )}
               {data.pd_zone.is_in_ote && <Pill label="✨ In OTE" color="#a78bfa" size="xs" />}
               {data.killzone.is_killzone_active && <Pill label="🔥 Killzone Active" color="#f59e0b" size="xs" />}
             </div>
             {/* Score breakdown bars */}
             <ScoreBreakdown
               breakdown={data.confluence.breakdown}
-              maxPer={{ pd_zone: 4, sweep: 5, ob: 5, killzone: 3, structure: 3, mm_flow: 4, smt: 2, vp: 2 }}
+              maxPer={{ pd_zone: 4, sweep: 5, ob: 5, killzone: 3, structure: 3, mm_flow: 4, smt: 2, vp: 2, wyckoff: 2 }}
             />
           </div>
 

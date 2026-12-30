@@ -387,36 +387,36 @@ class ConfluenceEngine:
             return 0
 
         dist = fib_data.get("nearest_distance_pct")
-        nearest = fib_data.get("nearest_level")
-        price_zone = fib_data.get("price_zone", "")  # e.g. "RETRACEMENT", "EXTENSION", "AT_HIGH", "AT_LOW"
-        fib_dir = fib_data.get("direction")           # "UP" or "DOWN" (arah swing, bukan bias)
+        nearest = str(fib_data.get("nearest_level") or "")
+        zone_type = str(fib_data.get("zone_type") or "")
+        price_zone = str(fib_data.get("price_zone") or "")
+        fib_dir = fib_data.get("direction")  # "UP" (bullish impulse leg) or "DOWN" (bearish impulse leg)
 
-        if dist is None or nearest is None:
+        if dist is None or not nearest:
             return 0
 
-        # ── Zone alignment berdasarkan price_zone, BUKAN fib_dir ──
-        # Untuk BUY: ideal di zona retracement (harga sedang pullback ke level support Fib)
-        # Untuk SELL: ideal di zona retracement (harga sedang pullback ke level resistance Fib)
-        # Kedua kasus tersebut adalah RETRACEMENT dari swing sebelumnya.
-        is_retracement_zone = price_zone in ("RETRACEMENT", "GOLDEN_POCKET", "DEEP_RETRACEMENT")
+        # Impulse leg alignment with HTF bias:
+        # BUY setup ideally buys a retracement of an UP impulse leg (0.382–0.786 pullback)
+        # SELL setup ideally shorts a retracement of a DOWN impulse leg (0.382–0.786 bounce)
+        impulse_aligned = (
+            (bias == "BULLISH" and fib_dir == "UP") or
+            (bias == "BEARISH" and fib_dir == "DOWN")
+        )
+        in_sweet_spot = zone_type in ("GOLDEN_POCKET", "RETRACEMENT", "DEEP_RETRACEMENT") or (
+            any(k in price_zone for k in ("0.382", "0.5", "0.618", "0.786"))
+        )
+        is_ote_or_golden = zone_type == "GOLDEN_POCKET" or nearest in ("0.618", "0.786")
 
-        # Jika price_zone tidak tersedia, fallback ke fib_dir dengan logika benar:
-        # BUY setup di uptrend biasanya saat fib_dir=DOWN (sedang pullback)
-        # SELL setup di downtrend biasanya saat fib_dir=UP (sedang bouncing)
-        if not price_zone:
-            is_retracement_zone = (
-                (bias == "BULLISH" and fib_dir == "DOWN") or  # pullback dalam uptrend
-                (bias == "BEARISH" and fib_dir == "UP")       # bounce dalam downtrend
-            )
-
-        # Golden ratio 0.618 — strongest reversal/continuation level
-        if nearest == "0.618" and dist < 0.5 and is_retracement_zone:
+        # 4 pts — Golden Pocket / ICT OTE (0.618–0.786) aligned with HTF bias
+        if impulse_aligned and is_ote_or_golden and dist <= 1.0:
             return 4
-        if nearest in ("0.382", "0.5") and dist < 1.0 and is_retracement_zone:
+        # 3 pts — 0.382 / 0.5 / 0.618 / 0.786 retracement zone aligned with bias
+        if impulse_aligned and in_sweet_spot and dist <= 1.2:
             return 3
-        if nearest in ("0.382", "0.5", "0.618") and dist < 2.0:
+        # 2 pts — Near any key Fib level (0.382/0.5/0.618/0.786) within 1.8%
+        if nearest in ("0.382", "0.5", "0.618", "0.786") and dist <= 1.8:
             return 2
-        if dist < 3.0:
+        if dist < 2.8:
             return 1
         return 0
 

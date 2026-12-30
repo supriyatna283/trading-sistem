@@ -38,6 +38,9 @@ interface ScanResult {
   ict_badges?: string[];
   pd_zone?: string;
   in_ote?: boolean;
+  adx?: number | null;
+  vp_position?: string;
+  funding_rate?: number | null;
   rsi_1h?: number | null;
   orderbook_bias?: string;
   market_cap_tier?: string;
@@ -443,6 +446,25 @@ export function ProScannerPanel({
                             RSI {Number(row.rsi_1h).toFixed(0)}
                           </span>
                         )}
+                        {row.adx != null && (
+                          <span style={{
+                            fontSize: "0.58rem",
+                            color: row.adx >= 25 ? "#34d399" : row.adx >= 18 ? "#fbbf24" : "#f87171",
+                            fontFamily: "'JetBrains Mono', monospace",
+                            fontWeight: 700,
+                          }}>
+                            ADX {Number(row.adx).toFixed(0)}
+                          </span>
+                        )}
+                        {row.funding_rate != null && row.funding_rate !== 0 && (
+                          <span style={{
+                            fontSize: "0.56rem",
+                            color: Math.abs(row.funding_rate) > 0.0008 ? "#f87171" : "var(--text-muted)",
+                            fontFamily: "'JetBrains Mono', monospace",
+                          }}>
+                            FR {(row.funding_rate * 100).toFixed(3)}%
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -638,15 +660,15 @@ export function ProScannerPanel({
                     🔔 WA
                   </button>
                   <button
-                    onClick={(e) => { e.stopPropagation(); router.push(`/charts?symbol=${row.symbol}`); }}
+                    onClick={(e) => { e.stopPropagation(); router.push(`/charts?symbol=${row.symbol}&tf=${entryTf}&ai=true`); }}
                     style={{
-                      flex: 0.9, padding: "7px 0", borderRadius: 8,
-                      background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)",
-                      color: "#fff", fontSize: "0.65rem", fontWeight: 800, cursor: "pointer",
+                      flex: 1.05, padding: "7px 0", borderRadius: 8,
+                      background: "rgba(56,189,248,0.12)", border: "1px solid rgba(56,189,248,0.3)",
+                      color: "#7dd3fc", fontSize: "0.65rem", fontWeight: 800, cursor: "pointer",
                     }}
-                    title="Open interactive chart + DeepSeek AI"
+                    title="Open interactive chart + auto-launch DeepSeek R1 AI analysis"
                   >
-                    📈 Chart
+                    📈 Chart+AI
                   </button>
                 </div>
               </div>

@@ -797,6 +797,10 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
             else:
                 vp_position = "INSIDE_VA"
 
+        # 10. Wyckoff Schematic & GARCH Volatility Forecast (zero network calls, <2ms CPU)
+        wyckoff_res = _wyckoff_engine.analyze(df_entry, lookback=100)
+        garch_res = _garch_engine.analyze(df_entry)
+
         # ── Weighted Directional Consensus across ALL institutional pillars ────
         # No forced coin-flip tie-breaker: conflicting signals strictly stay NEUTRAL.
         dir_votes = 0.0
@@ -871,6 +875,19 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
             elif current_price >= vp_result.vah_price * 0.997:
                 dir_votes -= 1.0
 
+        # 9. Wyckoff Schematic & Spring/UTAD vote
+        wyckoff_score = 0
+        if wyckoff_res and wyckoff_res.schematic == "ACCUMULATION":
+            if wyckoff_res.spring_detected or wyckoff_res.phase in ("C", "D"):
+                dir_votes += 2.0
+            else:
+                dir_votes += 0.8
+        elif wyckoff_res and wyckoff_res.schematic == "DISTRIBUTION":
+            if wyckoff_res.utad_detected or wyckoff_res.phase in ("C", "D"):
+                dir_votes -= 2.0
+            else:
+                dir_votes -= 0.8
+
         # Strict consensus threshold: NEVER force a tie-breaker on conflicting signals
         if dir_votes >= 6.0:
             bias_direction = "STRONG_BUY"
@@ -916,8 +933,14 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
             elif vp_position == "INSIDE_VA":
                 vp_score = 1
 
-        total_score     = pd_score + sweep_score + ob_score + kz_score + structure_score + mm_score + smt_score + vp_score
-        max_score       = 28
+        if wyckoff_res and wyckoff_res.schematic != "NONE":
+            if is_bull_bias and wyckoff_res.schematic == "ACCUMULATION":
+                wyckoff_score = 2 if (wyckoff_res.spring_detected or wyckoff_res.phase in ("C", "D")) else 1
+            elif is_bear_bias and wyckoff_res.schematic == "DISTRIBUTION":
+                wyckoff_score = 2 if (wyckoff_res.utad_detected or wyckoff_res.phase in ("C", "D")) else 1
+
+        total_score     = pd_score + sweep_score + ob_score + kz_score + structure_score + mm_score + smt_score + vp_score + wyckoff_score
+        max_score       = 30
         score_pct       = round((total_score / max_score) * 100, 1)
         macro_restricted = macro_status["is_restricted"]
 
@@ -1087,6 +1110,11 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
             veto_reasons.append(f"Risk/Reward TP1 terlalu kecil (1:{rr_tp1_val:.2f} < 1:1.5)")
         if entry_zone and not level_structural:
             veto_reasons.append("Peringatan: Level dihitung via ATR_FALLBACK (tidak ada FVG/OB dekat)")
+        if entry_zone and garch_res and garch_res.vol_regime == "EXTREME":
+            e_px_chk = float(entry_zone.get("entry") or current_price)
+            sl_px_chk = float(entry_zone.get("stop_loss") or current_price)
+            if abs(e_px_chk - sl_px_chk) < garch_res.atr_equivalent * 0.5:
+                veto_reasons.append(f"Volatilitas GARCH EXTREME (±{garch_res.expected_daily_move_pct:.1f}%/hari) — SL rawan tersapu wick")
 
         execution_allowed = critical_pass and rr_valid and funding_safe
 
@@ -1219,7 +1247,7 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
 
             "confluence": {
                 "total_score":  total_score,
-                "max_score":    28,
+                "max_score":    30,
                 "score_pct":    score_pct,
                 "grade":        grade,
                 "bias":         bias_direction,
@@ -1242,6 +1270,7 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     "mm_flow":   mm_score,
                     "smt":       smt_score,
                     "vp":        vp_score,
+                    "wyckoff":   wyckoff_score,
                 },
                 "smt": {
                     "is_divergent": smt_result.is_divergent if smt_result else False,
@@ -1254,6 +1283,20 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     "val_price": vp_result.val_price,
                     "position":  vp_position,
                 } if vp_result else None,
+                "wyckoff": {
+                    "schematic":        wyckoff_res.schematic,
+                    "phase":            wyckoff_res.phase,
+                    "phase_confidence": wyckoff_res.phase_confidence,
+                    "signal":           wyckoff_res.signal,
+                    "spring_detected":  wyckoff_res.spring_detected,
+                    "utad_detected":    wyckoff_res.utad_detected,
+                    "effect_projection": wyckoff_res.effect_projection,
+                } if wyckoff_res else None,
+                "volatility": {
+                    "vol_regime":              garch_res.vol_regime,
+                    "expected_daily_move_pct": garch_res.expected_daily_move_pct,
+                    "atr_equivalent":          garch_res.atr_equivalent,
+                } if garch_res else None,
             },
         }
 

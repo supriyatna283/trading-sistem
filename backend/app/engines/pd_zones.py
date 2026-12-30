@@ -92,20 +92,39 @@ class PDZoneEngine:
         if df_htf.empty or len(df_htf) < 5:
             return self._empty_result(current_price)
 
-        # Find the swing range (recent high/low)
-        recent = df_htf.tail(lookback)
-        range_high = float(recent["high"].max())
-        range_low  = float(recent["low"].min())
+        # Find the swing range (recent high/low) + chronological impulse order
+        recent = df_htf.tail(lookback).reset_index(drop=True)
+        highs_arr = recent["high"].astype(float).values
+        lows_arr  = recent["low"].astype(float).values
+        sh_idx = int(np.argmax(highs_arr))
+        sl_idx = int(np.argmin(lows_arr))
+        range_high = float(highs_arr[sh_idx])
+        range_low  = float(lows_arr[sl_idx])
         range_size = range_high - range_low
 
         if range_size <= 0:
             return self._empty_result(current_price)
 
-        # HTF bias (last close vs midpoint)
         last_close = float(df_htf["close"].iloc[-1])
         range_mid  = range_low + range_size * 0.5
-        htf_bias   = "BULLISH" if last_close > range_mid else (
-                     "BEARISH" if last_close < range_mid else "SIDEWAYS")
+
+        # CRITICAL FIX: HTF impulse bias MUST NOT be `last_close > range_mid`!
+        # Previously, whenever a bullish leg pulled back into DISCOUNT (<50%), `last_close < range_mid`
+        # flipped `htf_bias` to BEARISH — making BUY in DISCOUNT mathematically impossible!
+        # True HTF dealing-range bias comes from impulse chronology (Low -> High = BULLISH dealing range;
+        # High -> Low = BEARISH dealing range), reinforced by HTF EMA20/EMA50 slope when available.
+        all_closes = df_htf["close"].astype(float)
+        ema_fast = float(all_closes.ewm(span=min(20, len(all_closes)), adjust=False).mean().iloc[-1])
+        ema_slow = float(all_closes.ewm(span=min(50, len(all_closes)), adjust=False).mean().iloc[-1])
+
+        if sh_idx > sl_idx:
+            # Swing Low formed first, then Swing High -> Bullish dealing range (unless broken below range_low)
+            htf_bias = "BEARISH" if (current_price < range_low and ema_fast < ema_slow) else "BULLISH"
+        elif sl_idx > sh_idx:
+            # Swing High formed first, then Swing Low -> Bearish dealing range (unless broken above range_high)
+            htf_bias = "BULLISH" if (current_price > range_high and ema_fast > ema_slow) else "BEARISH"
+        else:
+            htf_bias = "BULLISH" if ema_fast > ema_slow else ("BEARISH" if ema_fast < ema_slow else "SIDEWAYS")
 
         # Key Fib levels
         premium_threshold  = range_low + range_size * self.PREMIUM_LEVEL
