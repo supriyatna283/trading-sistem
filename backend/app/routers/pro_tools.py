@@ -39,6 +39,7 @@ from app.engines.smt_divergence import SMTDivergenceEngine
 from app.engines.volume_profile import VolumeProfileEngine
 from app.engines.sentiment import SentimentEngine
 from app.utils.killzones import get_killzone_status as _get_killzone_status
+from app.utils.indicators import calculate_adx
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -710,13 +711,30 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         symbol = req.symbol.upper()
         correlated_sym = "ETHUSDT" if symbol == "BTCUSDT" else "BTCUSDT"
 
-        # Fetch all required candles + macro news in PARALLEL (1 network round-trip instead of 4!)
-        df_entry_raw, df_htf_raw, df_corr_raw, macro_status = await asyncio.gather(
+        # Fetch all required candles + macro news + live funding rate in PARALLEL
+        df_entry_raw, df_htf_raw, df_corr_raw, macro_status, funding_raw = await asyncio.gather(
             _data_engine.get_candles(symbol, req.timeframe, limit=200),
             _data_engine.get_candles(symbol, req.htf, limit=100),
             _data_engine.get_candles(correlated_sym, req.timeframe, limit=200),
             _macro_engine.check_news_proximity_async(warning_minutes=60),
+            _sentiment_engine.get_funding_rates([symbol]),
+            return_exceptions=True,
         )
+        if isinstance(df_entry_raw, Exception):
+            raise df_entry_raw
+        if isinstance(df_htf_raw, Exception):
+            df_htf_raw = None
+        if isinstance(df_corr_raw, Exception):
+            df_corr_raw = None
+        if isinstance(macro_status, Exception):
+            macro_status = {"is_restricted": False, "message": ""}
+        # Safe funding extraction
+        funding_rate: Optional[float] = None
+        if isinstance(funding_raw, list) and funding_raw:
+            try:
+                funding_rate = float(funding_raw[0].get("funding_rate"))
+            except (TypeError, ValueError):
+                funding_rate = None
 
         if df_entry_raw is None or df_entry_raw.empty:
             raise HTTPException(status_code=404, detail=f"No candle data for {symbol}")
@@ -750,12 +768,17 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         fvg_result_raw = _fvg_engine.analyze(df_entry)
         fvg_data       = _fvg_engine.to_dict(fvg_result_raw)
 
-        # 6. Market Structure & MMFlow for enhanced scoring
+        # 6. Market Structure (Entry + HTF) & MMFlow for enhanced scoring
         ms_result = _ms_engine.analyze(df_entry, symbol, req.timeframe)
+        ms_htf = _ms_engine.analyze(df_htf, symbol, req.htf) if df_htf is not None and not df_htf.empty else None
+        htf_bias = ms_htf.bias if ms_htf is not None else "SIDEWAYS"
         structure_score = 3 if any(l.label in ["BOS", "CHOCH"] for l in ms_result.structure_labels[-5:]) else 0
 
         mm_result = _mm_engine.analyze(df_entry)
         mm_score = mm_result.confluence_score
+
+        # 7. ADX(14) Trend Regime Check
+        adx_val = calculate_adx(df_entry)
 
         # 8. SMT Divergence Check (Sprint D)
         if df_corr is not None and not df_corr.empty:
@@ -765,9 +788,17 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
 
         # 9. Volume Profile Check (Sprint D)
         vp_result = _vp_engine.analyze(df_entry)
+        vp_position = "UNKNOWN"
+        if vp_result is not None:
+            if current_price <= vp_result.val_price:
+                vp_position = "BELOW_VAL"
+            elif current_price >= vp_result.vah_price:
+                vp_position = "ABOVE_VAH"
+            else:
+                vp_position = "INSIDE_VA"
 
-        # ── Weighted Directional Consensus across all ICT pillars ────────────
-        # Fixes bug where a single old/weak liquidity sweep overrode bearish structure/FVG/breaker.
+        # ── Weighted Directional Consensus across ALL institutional pillars ────
+        # No forced coin-flip tie-breaker: conflicting signals strictly stay NEUTRAL.
         dir_votes = 0.0
 
         # 1. PD Zone vote (+2 Discount/BUY, -2 Premium/SELL)
@@ -780,9 +811,11 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         latest_sw = sweep_result.get("latest_sweep")
         raw_sweep_score = sweep_result.get("score", 0)
         sw_dir = sweep_result.get("bias_from_sweep")
+        has_confirmed_recent_sweep = False
         if latest_sw and sw_dir in ("BUY", "SELL"):
             sw_bar = latest_sw.get("sweep_bar_idx", 0)
             is_recent_sw = sw_bar >= 55  # within last ~25 bars of 80-bar lookback
+            has_confirmed_recent_sweep = bool(is_recent_sw and latest_sw.get("is_confirmed"))
             sw_weight = float(raw_sweep_score) if is_recent_sw else float(raw_sweep_score) * 0.4
             dir_votes += sw_weight if sw_dir == "BUY" else -sw_weight
 
@@ -797,11 +830,16 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         elif fvg_bias == "SELL":
             dir_votes -= 2.0
 
-        # 4. Market Structure bias vote
+        # 4. Market Structure bias vote (Entry TF + HTF Trend Anchor)
         if ms_result.bias == "BULLISH":
             dir_votes += 2.0
         elif ms_result.bias == "BEARISH":
             dir_votes -= 2.0
+
+        if htf_bias == "BULLISH":
+            dir_votes += 2.5
+        elif htf_bias == "BEARISH":
+            dir_votes -= 2.5
 
         # 5. Best Order Block vote
         if scored_obs:
@@ -812,30 +850,43 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                 dir_votes -= 1.5
 
         # 6. MM Flow phase vote
-        if mm_result.mm_phase in ("ACCUMULATION", "MARKUP"):
+        if mm_result.mm_phase in ("ACCUMULATION", "MARKUP", "TRENDING_UP"):
             dir_votes += 1.0
-        elif mm_result.mm_phase in ("DISTRIBUTION", "MARKDOWN"):
+        elif mm_result.mm_phase in ("DISTRIBUTION", "MARKDOWN", "TRENDING_DOWN"):
             dir_votes -= 1.0
 
-        if dir_votes >= 5.0:
+        # 7. SMT Divergence vote (now actively scored!)
+        smt_score = 0
+        if smt_result and smt_result.is_divergent:
+            if smt_result.smt_type == "BULLISH":
+                dir_votes += 2.0
+            elif smt_result.smt_type == "BEARISH":
+                dir_votes -= 2.0
+
+        # 8. Volume Profile positioning vote (discount below VAL favors BUY, premium above VAH favors SELL)
+        vp_score = 0
+        if vp_result is not None:
+            if current_price <= vp_result.val_price * 1.003:
+                dir_votes += 1.0
+            elif current_price >= vp_result.vah_price * 0.997:
+                dir_votes -= 1.0
+
+        # Strict consensus threshold: NEVER force a tie-breaker on conflicting signals
+        if dir_votes >= 6.0:
             bias_direction = "STRONG_BUY"
-        elif dir_votes >= 1.5:
+        elif dir_votes >= 2.0:
             bias_direction = "BUY"
-        elif dir_votes <= -5.0:
+        elif dir_votes <= -6.0:
             bias_direction = "STRONG_SELL"
-        elif dir_votes <= -1.5:
+        elif dir_votes <= -2.0:
             bias_direction = "SELL"
         else:
-            # Tie-breaker: use PD zone signal or FVG bias if non-neutral
-            bias_direction = (
-                fvg_bias if fvg_bias != "NEUTRAL" else
-                (pd_result.signal if pd_result.signal in ("BUY", "SELL") else "NEUTRAL")
-            )
+            bias_direction = "NEUTRAL"
 
         is_bull_bias = bias_direction in ("BUY", "STRONG_BUY")
         is_bear_bias = bias_direction in ("SELL", "STRONG_SELL")
 
-        # ── Aggregate confluence score (0–24 scale, direction-aligned) ──────
+        # ── Aggregate confluence score (0–28 scale, direction-aligned) ──────
         pd_score    = _pd_engine.score_for_confluence(pd_result, "BUY" if is_bull_bias else ("SELL" if is_bear_bias else "NEUTRAL"))
         sweep_score = raw_sweep_score if (
             (is_bull_bias and sw_dir == "BUY") or
@@ -855,28 +906,54 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
         if (is_bull_bias and ms_result.bias == "BEARISH") or (is_bear_bias and ms_result.bias == "BULLISH"):
             structure_score = max(0, structure_score - 2)
 
-        total_score     = pd_score + sweep_score + ob_score + kz_score + structure_score + mm_score
-        max_score       = 24
+        if smt_result and smt_result.is_divergent:
+            if (is_bull_bias and smt_result.smt_type == "BULLISH") or (is_bear_bias and smt_result.smt_type == "BEARISH"):
+                smt_score = 2
+
+        if vp_result is not None:
+            if (is_bull_bias and current_price <= vp_result.poc_price) or (is_bear_bias and current_price >= vp_result.poc_price):
+                vp_score = 2
+            elif vp_position == "INSIDE_VA":
+                vp_score = 1
+
+        total_score     = pd_score + sweep_score + ob_score + kz_score + structure_score + mm_score + smt_score + vp_score
+        max_score       = 28
         score_pct       = round((total_score / max_score) * 100, 1)
         macro_restricted = macro_status["is_restricted"]
 
-        # Cap the score and force WAIT/NEUTRAL during high-impact news or synthetic fallback data.
+        # ── Institutional Quality Gates (Hard Veto Engine) ──────────────────
+        htf_conflict = (
+            (is_bull_bias and htf_bias == "BEARISH")
+            or (is_bear_bias and htf_bias == "BULLISH")
+        )
+        clear_consensus = is_bull_bias or is_bear_bias
+        regime_ok = (adx_val is None) or (adx_val >= 18.0) or has_confirmed_recent_sweep
+        funding_safe = True
+        if funding_rate is not None:
+            if is_bull_bias and funding_rate > 0.0008:
+                funding_safe = False
+            elif is_bear_bias and funding_rate < -0.0008:
+                funding_safe = False
+
+        veto_reasons: List[str] = []
         if is_synthetic:
-            score_pct = min(score_pct, 35)
-            grade = "WAIT"
-            signal = "SYNTHETIC DATA — NO LIVE TRADE"
-        elif macro_restricted:
-            score_pct = min(score_pct, 40)
-            grade = "WAIT"
-            signal = "NEUTRAL"
-        else:
-            grade = ("A+" if score_pct >= 90 else "A" if score_pct >= 80 else
-                     "B"  if score_pct >= 65 else "C" if score_pct >= 50 else
-                     "D"  if score_pct >= 30 else "WAIT")
-            signal = ("HIGH CONVICTION ENTRY" if total_score >= 19 else
-                      "VALID SETUP"           if total_score >= 15 else
-                      "WATCHLIST"             if total_score >= 11 else
-                      "WAIT")
+            veto_reasons.append("Data sintetis — koneksi exchange sedang terputus")
+        if macro_restricted:
+            veto_reasons.append(f"Macro news berisiko tinggi: {macro_status['message']}")
+        if not clear_consensus:
+            veto_reasons.append(f"Sinyal saling bertentangan / tidak tegas (vote={dir_votes:+.1f}, butuh ≥|2.0|)")
+        if htf_conflict:
+            veto_reasons.append(f"Melawan tren HTF {req.htf.upper()} ({htf_bias})")
+        if not regime_ok and adx_val is not None:
+            veto_reasons.append(f"Market chop/ranging berat (ADX={adx_val:.1f} < 18) tanpa sweep terkonfirmasi")
+        if not funding_safe and funding_rate is not None:
+            veto_reasons.append(f"Funding ekstrem ({funding_rate*100:.4f}%) — risiko squeeze")
+        if vp_result is not None and is_bull_bias and current_price > vp_result.vah_price * 1.002:
+            veto_reasons.append(f"Peringatan: BUY di atas VAH ({vp_result.vah_price:.4f}) — rawan pullback")
+        elif vp_result is not None and is_bear_bias and current_price < vp_result.val_price * 0.998:
+            veto_reasons.append(f"Peringatan: SELL di bawah VAL ({vp_result.val_price:.4f}) — rawan bounce")
+
+        critical_pass = (not is_synthetic) and (not macro_restricted) and clear_consensus and (not htf_conflict) and regime_ok
 
         # ── Auto Trade Plan (Strictly Direction-Aligned & Mathematically Validated) ──
         trade_plan = None
@@ -1003,7 +1080,54 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                         "risk_pct": round(risk_u / e_px * 100, 3),
                     }
 
-        if entry_zone and (is_bull_bias or is_bear_bias) and not macro_restricted and not is_synthetic:
+        rr_tp1_val = float(entry_zone.get("rr_tp1") or 0) if entry_zone else 0.0
+        rr_valid = bool(entry_zone and rr_tp1_val >= 1.5)
+        level_structural = bool(entry_zone and level_source in ("FVG", "BREAKER", "ORDER_BLOCK"))
+        if entry_zone and (is_bull_bias or is_bear_bias) and not rr_valid:
+            veto_reasons.append(f"Risk/Reward TP1 terlalu kecil (1:{rr_tp1_val:.2f} < 1:1.5)")
+        if entry_zone and not level_structural:
+            veto_reasons.append("Peringatan: Level dihitung via ATR_FALLBACK (tidak ada FVG/OB dekat)")
+
+        execution_allowed = critical_pass and rr_valid and funding_safe
+
+        # Gate-aware grading: never award A+/A when a critical institutional gate fails
+        if is_synthetic:
+            score_pct = min(score_pct, 30)
+            grade = "WAIT"
+            signal = "SYNTHETIC DATA — NO LIVE TRADE"
+        elif macro_restricted:
+            score_pct = min(score_pct, 35)
+            grade = "WAIT"
+            signal = "NEWS VETO — WAIT"
+        elif not critical_pass:
+            score_pct = min(score_pct, 49)
+            grade = "WAIT"
+            signal = "NO TRADE — GATE BLOCKED"
+        elif not funding_safe or not rr_valid:
+            score_pct = min(score_pct, 59)
+            grade = "C"
+            signal = "HIGH RISK — WAIT"
+        else:
+            grade = ("A+" if score_pct >= 85 and level_structural else
+                     "A"  if score_pct >= 75 else
+                     "B"  if score_pct >= 60 else
+                     "C"  if score_pct >= 48 else "WAIT")
+            signal = ("HIGH CONVICTION ENTRY" if score_pct >= 75 and level_structural else
+                      "VALID SETUP"           if score_pct >= 60 else
+                      "WATCHLIST"             if score_pct >= 48 else "WAIT")
+
+        quality_gates = {
+            "data_live":        not is_synthetic,
+            "macro_clear":      not macro_restricted,
+            "clear_consensus":  clear_consensus,
+            "htf_aligned":      not htf_conflict,
+            "regime_ok":        regime_ok,
+            "funding_safe":     funding_safe,
+            "rr_valid":         rr_valid if (is_bull_bias or is_bear_bias) else False,
+            "level_structural": level_structural,
+        }
+
+        if entry_zone and (is_bull_bias or is_bear_bias) and execution_allowed:
             trade_plan = {
                 "bias":         bias_direction,
                 "direction":    "BUY" if is_bull_bias else "SELL",
@@ -1095,20 +1219,29 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
 
             "confluence": {
                 "total_score":  total_score,
-                "max_score":    24,
+                "max_score":    28,
                 "score_pct":    score_pct,
                 "grade":        grade,
                 "bias":         bias_direction,
-                "signal":        signal,
+                "signal":       signal,
+                "dir_votes":    round(dir_votes, 2),
+                "htf_bias":     htf_bias,
+                "adx":          round(adx_val, 1) if adx_val is not None else None,
+                "funding_rate": round(funding_rate, 6) if funding_rate is not None else None,
+                "execution_allowed": execution_allowed,
+                "quality_gates": quality_gates,
+                "veto_reasons": veto_reasons,
                 "macro_restricted": macro_status["is_restricted"],
                 "macro_message": macro_status["message"],
                 "breakdown": {
-                    "pd_zone":  pd_score,
-                    "sweep":    sweep_score,
-                    "ob":       ob_score,
-                    "killzone": kz_score,
+                    "pd_zone":   pd_score,
+                    "sweep":     sweep_score,
+                    "ob":        ob_score,
+                    "killzone":  kz_score,
                     "structure": structure_score,
-                    "mm_flow":  mm_score,
+                    "mm_flow":   mm_score,
+                    "smt":       smt_score,
+                    "vp":        vp_score,
                 },
                 "smt": {
                     "is_divergent": smt_result.is_divergent if smt_result else False,
@@ -1119,6 +1252,7 @@ async def get_full_sprint1_analysis(req: FullAnalysisRequest):
                     "poc_price": vp_result.poc_price,
                     "vah_price": vp_result.vah_price,
                     "val_price": vp_result.val_price,
+                    "position":  vp_position,
                 } if vp_result else None,
             },
         }

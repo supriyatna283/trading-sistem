@@ -221,15 +221,19 @@ def _safe_float(v, decimals=4) -> Optional[float]:
         return None
 
 
-def _signal_grade(score: int, max_score: int) -> str:
-    """Grade a signal A+/A/B/C based on confluence score percentile."""
+def _signal_grade(score: int, max_score: int, signal: str = "BUY", veto_reasons: Optional[List[str]] = None) -> str:
+    """Grade a signal A+/A/B/C/WAIT based on confluence score AND hard risk veto status."""
+    if signal == "WAIT":
+        return "WAIT"
     if max_score <= 0:
         return "C"
     pct = (score / max_score) * 100
-    if pct >= 80:
+    # Prevent displaying A+/A when hard risk warnings/vetoes exist
+    has_veto = bool(veto_reasons)
+    if pct >= 80 and not has_veto:
         return "A+"
     elif pct >= 65:
-        return "A"
+        return "A" if not has_veto else "B"
     elif pct >= 45:
         return "B"
     return "C"
@@ -853,6 +857,16 @@ async def _build_market_context(symbol: str, timeframe: str) -> dict:
     fib_det  = conf_details.get("fibonacci", {})
     macd_det = conf_details.get("macd", {})
     rsi_det  = conf_details.get("rsi", {})
+    quality_gates = conf_details.get("quality_gates", {}) if isinstance(conf_details, dict) else {}
+    veto_reasons = list(conf_details.get("veto_reasons", []) if isinstance(conf_details, dict) else [])
+
+    # Sync extra real-time ADX chop veto from ai_analysis calculation
+    if adx_num > 0 and adx_num < 18 and signal != "WAIT":
+        msg = f"Market chop/ranging berat (ADX={adx_num:.1f} < 18)"
+        if msg not in veto_reasons:
+            veto_reasons.append(msg)
+        signal = "WAIT"
+
     confluence_highlights = {
         # Signal Generators (12 pts max)
         "fibonacci_near_key_level": bool(fib_det.get("is_near_key_level", False)),
@@ -933,6 +947,8 @@ async def _build_market_context(symbol: str, timeframe: str) -> dict:
             "pct": round(confluence_score / max_score * 100) if max_score else 0,
             "recommendation": recommendation,
             "highlights": confluence_highlights,
+            "quality_gates": quality_gates,
+            "veto_reasons": veto_reasons,
         },
         "indicators": {
             # ── Primary Signal Generators (Fibonacci + MACD + RSI) ──
@@ -1088,7 +1104,9 @@ def _build_prompt(ctx: dict, setup: dict, active_signal: Optional[dict] = None) 
     ob_detail = ctx.get("smc_detail", {}).get("order_blocks", [])
     fvg_detail = ctx.get("smc_detail", {}).get("fvg_zones", [])
     liq_prices = ctx.get("smc_detail", {}).get("liquidity_prices", [])
-    grade = _signal_grade(conf["score"], conf["max_score"])
+    veto_reasons = conf.get("veto_reasons") or []
+    grade = _signal_grade(conf["score"], conf["max_score"], signal=signal, veto_reasons=veto_reasons)
+    veto_str = " | ".join(veto_reasons) if veto_reasons else "NONE (All hard risk gates passed)"
 
     # Compact structure & SMC strings
     recent_struct = smc.get("recent_structure", [])
@@ -1203,6 +1221,7 @@ def _build_prompt(ctx: dict, setup: dict, active_signal: Optional[dict] = None) 
 - MTF Aligned: {ctx.get('_mtf_raw', {}).get('aligned', False) if isinstance(ctx.get('_mtf_raw'), dict) else 'N/A'} | RS vs BTC: {macro.get('rs_vs_btc')}
 - Confluence Passed: {', '.join(passed_checks) if passed_checks else 'None'}
 - Confluence Missing: {', '.join(failed_checks) if failed_checks else 'None'}
+- Quality Gate / Risk Veto Status: {veto_str}
 
 [3. FIBONACCI, ICT OTE & SMART MONEY (SMC)]
 - Fib Swing ({ind.get('fib_direction')}): Low={ind.get('fib_swing_low')} -> High={ind.get('fib_swing_high')} | Zone={ind.get('fib_price_zone')}
@@ -1338,21 +1357,50 @@ async def _stream_ai_analysis(
     else:
         confidence = "LOW"
 
-    # Signal grade for frontend badge
-    signal_grade = _signal_grade(ctx["confluence"]["score"], ctx["confluence"]["max_score"])
+    # Enforce minimum R:R gate on final setup before emitting BUY/SELL
+    rr_check = setup_levels.get("risk_reward")
+    veto_reasons = list(ctx["confluence"].get("veto_reasons") or [])
+    quality_gates = dict(ctx["confluence"].get("quality_gates") or {})
+    effective_signal = ctx["signal"]
+    if effective_signal in ("BUY", "SELL") and (rr_check is None or rr_check < 1.5):
+        veto_reasons.append(f"Risk/Reward di bawah minimum 1:1.5 (R:R={rr_check})")
+        quality_gates["rr_min_1_5"] = False
+        effective_signal = "WAIT"
+        setup_levels = {
+            **setup_levels,
+            "entry_low": None, "entry_high": None,
+            "stop_loss": None, "tp1": None, "tp2": None, "tp3": None,
+            "invalidation_level": None,
+        }
+    elif effective_signal in ("BUY", "SELL"):
+        quality_gates["rr_min_1_5"] = True
+
+    ctx["signal"] = effective_signal
+    ctx["confluence"]["veto_reasons"] = veto_reasons
+    ctx["confluence"]["quality_gates"] = quality_gates
+
+    # Signal grade for frontend badge (veto-aware: WAIT never displays A+/A)
+    signal_grade = _signal_grade(
+        ctx["confluence"]["score"],
+        ctx["confluence"]["max_score"],
+        signal=effective_signal,
+        veto_reasons=veto_reasons,
+    )
 
     full_setup = {
         "symbol": ctx["symbol"],
         "timeframe": ctx["timeframe"],
-        "signal": ctx["signal"],
+        "signal": effective_signal,
         "confidence": confidence,
-        "signal_grade": signal_grade,  # NEW: A+/A/B/C grade badge
+        "signal_grade": signal_grade,  # A+/A/B/C/WAIT (veto-aware)
         "confluence_score": ctx["confluence"]["score"],
         "max_score": ctx["confluence"]["max_score"],
         "confluence_pct": conf_pct,
         "signal_score_pct": conf_pct,
         "recommendation": ctx["confluence"]["recommendation"],
         "session": ctx.get("session"),
+        "quality_gates": quality_gates,
+        "veto_reasons": veto_reasons,
         "entry": setup_levels.get("entry_low"),
         "entry_low": setup_levels.get("entry_low"),
         "entry_high": setup_levels.get("entry_high"),
@@ -1511,7 +1559,8 @@ async def _stream_ai_analysis(
     logger.info(f"[AI] AI generation for {symbol} took {t_end_ai - t_start_ai:.2f}s")
 
     # ── 5a. Shadow Tracking (False Negative from AI Filter) ──
-    if "VERDICT: WAIT" in full_answer.upper() and ctx["signal"] in ["BUY", "SELL"] and ctx["confluence"]["score"] >= 60:
+    # BUG FIX: confluence["score"] is on 0-18 scale, NOT 0-100. Use confluence["pct"].
+    if "VERDICT: WAIT" in full_answer.upper() and ctx["signal"] in ["BUY", "SELL"] and ctx["confluence"]["pct"] >= 60:
         try:
             from app.database import SessionLocal
             from app.models.shadow_setup import ShadowSetup

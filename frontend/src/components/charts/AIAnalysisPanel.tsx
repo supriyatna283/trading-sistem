@@ -11,12 +11,14 @@ interface SetupData {
   timeframe: string;
   signal: "BUY" | "SELL" | "WAIT";
   confidence: "LOW" | "MEDIUM" | "HIGH";
-  signal_grade?: "A+" | "A" | "B" | "C";
+  signal_grade?: "A+" | "A" | "B" | "C" | "WAIT";
   confluence_score: number;
   max_score: number;
   confluence_pct: number;
   recommendation: string;
   session?: string;
+  quality_gates?: Record<string, boolean>;
+  veto_reasons?: string[];
   entry: number | null;
   entry_low: number | null;
   entry_high: number | null;
@@ -75,15 +77,16 @@ function fmt(v: number | null | undefined, dec = 4): string {
 // Sub-components
 // ─────────────────────────────────────────────────
 
-function GradeTag({ grade }: { grade?: "A+" | "A" | "B" | "C" | string }) {
+function GradeTag({ grade }: { grade?: "A+" | "A" | "B" | "C" | "WAIT" | string }) {
   if (!grade) return null;
   const cfg: Record<string, { bg: string; color: string; glow: string }> = {
-    "A+": { bg: "linear-gradient(135deg,#064e3b,#10b981)", color: "#6ee7b7", glow: "rgba(16,185,129,0.4)" },
-    "A":  { bg: "linear-gradient(135deg,#1e3a5f,#3b82f6)", color: "#93c5fd", glow: "rgba(59,130,246,0.35)" },
-    "B":  { bg: "linear-gradient(135deg,#451a03,#f59e0b)", color: "#fcd34d", glow: "rgba(245,158,11,0.35)" },
-    "C":  { bg: "linear-gradient(135deg,#450a0a,#ef4444)", color: "#fca5a5", glow: "rgba(239,68,68,0.3)" },
+    "A+":   { bg: "linear-gradient(135deg,#064e3b,#10b981)", color: "#6ee7b7", glow: "rgba(16,185,129,0.4)" },
+    "A":    { bg: "linear-gradient(135deg,#1e3a5f,#3b82f6)", color: "#93c5fd", glow: "rgba(59,130,246,0.35)" },
+    "B":    { bg: "linear-gradient(135deg,#451a03,#f59e0b)", color: "#fcd34d", glow: "rgba(245,158,11,0.35)" },
+    "C":    { bg: "linear-gradient(135deg,#450a0a,#ef4444)", color: "#fca5a5", glow: "rgba(239,68,68,0.3)" },
+    "WAIT": { bg: "linear-gradient(135deg,#1e293b,#334155)", color: "#cbd5e1", glow: "rgba(100,116,139,0.25)" },
   };
-  const c = cfg[grade] ?? cfg["C"];
+  const c = cfg[grade] ?? cfg["WAIT"];
   return (
     <div style={{
       background: c.bg, boxShadow: `0 0 10px ${c.glow}`,
@@ -1117,6 +1120,29 @@ export default function AIAnalysisPanel({ symbol, timeframe, isOpen, onClose, on
                   )}
                 </div>
               </div>
+
+              {/* Quality Gates / Risk Veto Strip */}
+              {((setup.veto_reasons && setup.veto_reasons.length > 0) || (setup.quality_gates && Object.keys(setup.quality_gates).length > 0)) && (
+                <div style={{
+                  margin: "6px 10px",
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: setup.veto_reasons && setup.veto_reasons.length > 0 ? "rgba(245,158,11,0.08)" : "rgba(16,185,129,0.07)",
+                  border: `1px solid ${setup.veto_reasons && setup.veto_reasons.length > 0 ? "rgba(245,158,11,0.3)" : "rgba(16,185,129,0.25)"}`,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}>
+                  <div style={{ fontSize: "0.56rem", fontWeight: 800, color: setup.veto_reasons && setup.veto_reasons.length > 0 ? "#fbbf24" : "#34d399", letterSpacing: "0.05em", textTransform: "uppercase" }}>
+                    {setup.veto_reasons && setup.veto_reasons.length > 0
+                      ? `🛡️ Risk Gate Warnings (${setup.veto_reasons.length})`
+                      : "🛡️ All Hard Risk Gates Passed"}
+                  </div>
+                  {setup.veto_reasons && setup.veto_reasons.map((reason, idx) => (
+                    <div key={idx} style={{ fontSize: "0.6rem", color: "#fde68a", lineHeight: 1.35 }}>• {reason}</div>
+                  ))}
+                </div>
+              )}
 
               {/* Gauges Row — always shown (including WAIT) with real ADX + Stoch RSI data */}
               <div id="ai-gauges-row">

@@ -39,8 +39,9 @@ from app.schemas.market_data import MarketBias, SmartMoneyAnalysis
 from app.schemas.trade_setup import ConfluenceResult
 from app.utils.indicators import (
     calculate_rsi, calculate_macd, calculate_fibonacci,
-    detect_divergence,
+    detect_divergence, calculate_adx, calculate_ema,
 )
+from app.utils.killzones import get_killzone_status
 
 
 TIMEFRAMES = ["1d", "4h", "1h", "15m", "5m"]
@@ -171,18 +172,20 @@ class ConfluenceEngine:
         }
 
         # ==============================================================
-        # SIGNAL GENERATOR 2 — MACD
+        # SIGNAL GENERATOR 2 — MACD (true momentum/crossover series check)
         # ==============================================================
         macd_line, signal_line, hist = calculate_macd(entry_df)
-        macd_score = self._score_macd(macd_line, signal_line, hist, dominant_bias)
+        macd_series = self._compute_macd_hist_tail(entry_df)
+        macd_score, macd_state = self._score_macd(macd_line, signal_line, hist, dominant_bias, macd_series)
         total_score += macd_score
         signal_scores["macd"] = macd_score
         details["macd"] = {
             "macd_line":   macd_line,
             "signal_line": signal_line,
             "histogram":   hist,
+            "momentum":    macd_state,
             "aligned":     macd_score >= 2,
-            "crossover":   macd_score == SCORE_WEIGHTS["macd_signal"],
+            "crossover":   macd_state in ("FRESH_CROSS", "EXPANDING"),
             "score":       macd_score,
             "max":         SCORE_WEIGHTS["macd_signal"],
         }
@@ -267,9 +270,83 @@ class ConfluenceEngine:
             "score": news_score,
         }
 
-        # Final recommendation
+        # ==============================================================
+        # INSTITUTIONAL RISK VETO & QUALITY GATES (Anti-False-Signal)
+        # ==============================================================
+        veto_reasons: List[str] = []
+        adx_val = calculate_adx(entry_df)
+        ema200_val = calculate_ema(entry_df, 200)
+        last_close = float(entry_df.iloc[-1]["close"])
+
+        # Gate 1: HTF conflict
+        htf_conflict = (bias_1d != "SIDEWAYS" and bias_4h != "SIDEWAYS" and bias_1d != bias_4h)
+        if htf_conflict:
+            veto_reasons.append(f"HTF conflict: 1D={bias_1d} vs 4H={bias_4h}")
+
+        # Gate 2: Low-ADX dead chop (prevent whipsaw losses)
+        adx_chop = adx_val is not None and adx_val < 18.0
+        if adx_chop:
+            veto_reasons.append(f"Market chop/ranging berat (ADX={adx_val:.1f} < 18)")
+
+        # Gate 3: High-impact news window
+        if not news_ok:
+            veto_reasons.append("High-impact news dalam radius ±2 jam")
+
+        # Gate 4: Extreme Funding Rate (crowd squeeze risk)
+        funding_rate = self._extract_funding_rate(sentiment_data, symbol)
+        funding_squeeze = False
+        if funding_rate is not None:
+            if dominant_bias == "BULLISH" and funding_rate > 0.0008:
+                funding_squeeze = True
+                veto_reasons.append(f"Funding ekstrem positif ({funding_rate*100:.4f}%) — risiko long squeeze")
+            elif dominant_bias == "BEARISH" and funding_rate < -0.0008:
+                funding_squeeze = True
+                veto_reasons.append(f"Funding ekstrem negatif ({funding_rate*100:.4f}%) — risiko short squeeze")
+
+        # Gate 5: EMA200 macro filter on entry TF (warn unless divergence confirms reversal)
+        ema200_aligned = True
+        if ema200_val is not None and dominant_bias != "SIDEWAYS":
+            if dominant_bias == "BULLISH" and last_close < ema200_val:
+                ema200_aligned = False
+            elif dominant_bias == "BEARISH" and last_close > ema200_val:
+                ema200_aligned = False
+        has_div_confirm = (
+            (dominant_bias == "BULLISH" and div_data.get("type") == "bullish") or
+            (dominant_bias == "BEARISH" and div_data.get("type") == "bearish")
+        )
+        if not ema200_aligned and not has_div_confirm:
+            veto_reasons.append(f"Counter-EMA200 tanpa konfirmasi divergence (harga vs EMA200)")
+
+        # Gate 6: MACD deceleration warning (histogram shrinking against bias)
+        macd_decel = macd_state == "DECELERATING"
+        if macd_decel and dominant_bias != "SIDEWAYS":
+            veto_reasons.append("Momentum MACD melemah (histogram menyusut)")
+
+        quality_gates = {
+            "htf_no_conflict": not htf_conflict,
+            "adx_trending": not adx_chop,
+            "news_clear": news_ok,
+            "funding_safe": not funding_squeeze,
+            "ema200_aligned": ema200_aligned or has_div_confirm,
+            "macd_momentum": not macd_decel,
+            "all_signal_gens_active": sum(1 for s in signal_scores.values() if s > 0) >= 2,
+        }
+        details["quality_gates"] = quality_gates
+        details["veto_reasons"] = veto_reasons
+        details["risk_context"] = {
+            "adx": adx_val,
+            "ema200": round(float(ema200_val), 6) if ema200_val is not None else None,
+            "funding_rate": funding_rate,
+            "macd_state": macd_state,
+        }
+
+        # Final recommendation (strict veto-aware)
         recommendation = self._get_recommendation(
-            total_score, dominant_bias, signal_scores
+            total_score,
+            dominant_bias,
+            signal_scores,
+            hard_veto=(htf_conflict or adx_chop or not news_ok),
+            soft_veto=(funding_squeeze or (not ema200_aligned and not has_div_confirm) or macd_decel),
         )
 
         return ConfluenceResult(
@@ -343,39 +420,84 @@ class ConfluenceEngine:
             return 1
         return 0
 
+    def _compute_macd_hist_tail(self, df: pd.DataFrame) -> tuple[Optional[float], Optional[float]]:
+        """Return (prev_hist, curr_hist) from real MACD(12,26,9) series to verify momentum direction."""
+        if df is None or len(df) < 35 or "close" not in df.columns:
+            return None, None
+        try:
+            closes = df["close"].astype(float)
+            fast = closes.ewm(span=12, adjust=False).mean()
+            slow = closes.ewm(span=26, adjust=False).mean()
+            macd_s = fast - slow
+            sig_s = macd_s.ewm(span=9, adjust=False).mean()
+            hist_s = macd_s - sig_s
+            return float(hist_s.iloc[-2]), float(hist_s.iloc[-1])
+        except Exception:
+            return None, None
+
+    def _extract_funding_rate(self, sentiment_data: Optional[Dict], symbol: str) -> Optional[float]:
+        """Extract latest perpetual funding rate for symbol from sentiment payload if available."""
+        if not sentiment_data or not isinstance(sentiment_data, dict):
+            return None
+        metrics = sentiment_data.get("market_metrics") or []
+        sym = symbol.upper()
+        for item in metrics:
+            if not isinstance(item, dict):
+                continue
+            item_sym = str(item.get("symbol", "")).upper()
+            if not item_sym or item_sym == sym:
+                try:
+                    return float(item.get("funding_rate"))
+                except (TypeError, ValueError):
+                    return None
+        return None
+
     def _score_macd(
         self,
         macd_line: Optional[float],
         signal_line: Optional[float],
         hist: Optional[float],
         bias: str,
-    ) -> int:
+        macd_tail: tuple[Optional[float], Optional[float]] = (None, None),
+    ) -> tuple[int, str]:
         """
-        Score MACD signal (0-4 pts).
+        Score MACD signal (0-4 pts) with TRUE bar-by-bar momentum validation.
 
-        4 pts — histogram aligned + fresh crossover detected
-        2 pts — histogram aligned with bias
-        0 pts — histogram opposes bias or unavailable
+        Returns (score, momentum_state):
+          4 pts — FRESH_CROSS (zero-line histogram flip in bias direction)
+          3 pts — EXPANDING   (aligned + histogram actively growing in bias direction)
+          1 pt  — DECELERATING (aligned sign, but histogram shrinking toward reversal)
+          0 pts — OPPOSING / UNAVAILABLE
         """
         if hist is None or macd_line is None or signal_line is None:
-            return 0
+            return 0, "UNAVAILABLE"
 
-        hist_aligned = (
-            (bias == "BULLISH" and hist > 0) or
-            (bias == "BEARISH" and hist < 0)
-        )
+        prev_hist, curr_hist = macd_tail
+        h_curr = curr_hist if curr_hist is not None else hist
 
-        if not hist_aligned:
-            return 0
+        if bias == "BULLISH":
+            if h_curr <= 0:
+                return 0, "OPPOSING"
+            if prev_hist is not None:
+                if prev_hist <= 0 < h_curr:
+                    return SCORE_WEIGHTS["macd_signal"], "FRESH_CROSS"
+                if h_curr > prev_hist:
+                    return 3, "EXPANDING"
+                return 1, "DECELERATING"
+            return (2, "ALIGNED") if macd_line > signal_line else (1, "DECELERATING")
 
-        # Detect fresh crossover: histogram is in early stage (< 30% of macd range)
-        crossover = False
-        if bias == "BULLISH" and macd_line > signal_line and macd_line != 0:
-            crossover = abs(hist) < abs(macd_line) * 0.3
-        elif bias == "BEARISH" and macd_line < signal_line and macd_line != 0:
-            crossover = abs(hist) < abs(macd_line) * 0.3
+        if bias == "BEARISH":
+            if h_curr >= 0:
+                return 0, "OPPOSING"
+            if prev_hist is not None:
+                if prev_hist >= 0 > h_curr:
+                    return SCORE_WEIGHTS["macd_signal"], "FRESH_CROSS"
+                if h_curr < prev_hist:
+                    return 3, "EXPANDING"
+                return 1, "DECELERATING"
+            return (2, "ALIGNED") if macd_line < signal_line else (1, "DECELERATING")
 
-        return SCORE_WEIGHTS["macd_signal"] if crossover else 2
+        return 0, "NEUTRAL"
 
     def _score_rsi(
         self,
@@ -477,15 +599,25 @@ class ConfluenceEngine:
         return last_vol > avg_vol * threshold
 
     def _check_session_quality(self, df: pd.DataFrame) -> bool:
-        """Trade only during London (08-16 UTC) or NY (13-21 UTC) session."""
-        if df.empty or "open_time" not in df.columns:
-            return True   # don't penalize if time unavailable
+        """Use unified DST-aware America/New_York ICT Killzone schedule for active liquidity."""
+        now_utc = None
+        if df is not None and not df.empty and "open_time" in df.columns:
+            try:
+                last_time = pd.Timestamp(df.iloc[-1]["open_time"])
+                if last_time.tzinfo is None:
+                    now_utc = last_time.tz_localize("UTC").to_pydatetime()
+                else:
+                    now_utc = last_time.tz_convert("UTC").to_pydatetime()
+            except Exception:
+                now_utc = None
         try:
-            last_time = pd.Timestamp(df.iloc[-1]["open_time"])
-            hour = last_time.hour if last_time.tzinfo is None else last_time.tz_convert("UTC").hour
-            return LONDON_SESSION[0] <= hour < LONDON_SESSION[1] or NY_SESSION[0] <= hour < NY_SESSION[1]
+            kz = get_killzone_status(now_utc)
+            return bool(kz.get("is_killzone_active")) or kz.get("current_session") in ("LONDON", "NY_PM")
         except Exception:
-            return True
+            if now_utc is None:
+                return True
+            hour = now_utc.hour
+            return LONDON_SESSION[0] <= hour < LONDON_SESSION[1] or NY_SESSION[0] <= hour < NY_SESSION[1]
 
     def _check_news_clear(self, news_events: Optional[List[Dict]]) -> bool:
         """No high-impact event within 2 hours of now."""
@@ -514,26 +646,23 @@ class ConfluenceEngine:
         score: int,
         dominant_bias: str,
         signal_scores: Dict[str, int],
+        hard_veto: bool = False,
+        soft_veto: bool = False,
     ) -> str:
         """
-        Generate recommendation based on score AND signal generator activity.
-
-        FIX: dominant_bias == "SIDEWAYS" selalu menghasilkan NEUTRAL — tidak ada trade.
-        Ini memastikan bahwa konflik HTF (1D vs 4H) yang sudah memaksa dominant_bias
-        ke SIDEWAYS tidak bisa menghasilkan sinyal BUY/SELL dalam kondisi apapun.
-
-        STRONG_BUY/STRONG_SELL : score >= 14  AND all 3 generators scored > 0
-        BUY/SELL                : score >= 10  AND >= 2 generators scored > 0
-        NEUTRAL                 : otherwise (termasuk dominant_bias == SIDEWAYS)
+        Generate strict, veto-aware recommendation:
+        - Hard veto (HTF conflict, ADX < 18 chop, high-impact news ±2h) → ALWAYS NEUTRAL
+        - STRONG_BUY/STRONG_SELL : score >= 14 AND all 3 generators > 0 AND no soft veto
+        - BUY/SELL                : score >= 11 AND >= 2 generators > 0 (capped from STRONG if soft veto)
+        - NEUTRAL                 : otherwise
         """
-        # Gate: jika dominant_bias SIDEWAYS → tidak ada trade apapun
-        if dominant_bias == "SIDEWAYS":
+        if dominant_bias == "SIDEWAYS" or hard_veto:
             return "NEUTRAL"
 
         active_generators = sum(1 for s in signal_scores.values() if s > 0)
 
-        if score >= 14 and active_generators == 3:
+        if score >= 14 and active_generators == 3 and not soft_veto:
             return "STRONG_BUY" if dominant_bias == "BULLISH" else "STRONG_SELL"
-        if score >= 10 and active_generators >= 2:
+        if score >= 11 and active_generators >= 2:
             return "BUY" if dominant_bias == "BULLISH" else "SELL"
         return "NEUTRAL"

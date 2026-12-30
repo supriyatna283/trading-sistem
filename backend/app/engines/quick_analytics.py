@@ -224,30 +224,42 @@ class QuickAnalyticsEngine:
                 return self._empty_wr()
 
             close = df["close"].astype(float)
+            high_s = df["high"].astype(float)
+            low_s = df["low"].astype(float)
 
-            # Compute RSI if missing
+            # Wilder's SMMA RSI(14) — matches live indicator engine (no SMA distortion)
             if "rsi" not in df.columns:
                 delta_c = close.diff()
-                gain = delta_c.clip(lower=0).rolling(14).mean()
-                loss = (-delta_c.clip(upper=0)).rolling(14).mean()
+                gain = delta_c.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+                loss = (-delta_c.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
                 rs = gain / loss.replace(0, np.nan)
-                df["rsi"] = 100 - (100 / (1 + rs))
+                df["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
 
             if "ema20" not in df.columns:
                 df["ema20"] = close.ewm(span=20, adjust=False).mean()
             if "ema50" not in df.columns:
                 df["ema50"] = close.ewm(span=50, adjust=False).mean()
-                
+
+            # Bar-by-bar ATR(14) — eliminates lookahead bias from using current ATR on past bars
+            prev_close = close.shift(1)
+            tr = pd.concat([
+                high_s - low_s,
+                (high_s - prev_close).abs(),
+                (low_s - prev_close).abs(),
+            ], axis=1).max(axis=1)
+            df["atr_hist"] = tr.ewm(alpha=1 / 14, adjust=False).mean().bfill()
+
+            # Real bar-by-bar ADX(14) — replaces old hardcoded df["adx"] = 25.0
             if "adx" not in df.columns:
-                try:
-                    from app.utils.indicators import calculate_adx
-                    # We can't easily populate the whole series with the single-value function `calculate_adx`,
-                    # but we can do a very fast proxy for ADX by looking at trend strength (ATR vs EMA distance)
-                    # or just skip the filter if ADX calculation is too heavy for this loop.
-                    # For simplicity, if ADX is not present, we will assign 25 so it passes the filter.
-                    df["adx"] = 25.0
-                except ImportError:
-                    df["adx"] = 25.0
+                up_move = high_s.diff()
+                down_move = -low_s.diff()
+                pos_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+                neg_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+                tr_smma = tr.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
+                pos_di = 100 * pos_dm.ewm(alpha=1 / 14, adjust=False).mean() / tr_smma
+                neg_di = 100 * neg_dm.ewm(alpha=1 / 14, adjust=False).mean() / tr_smma
+                dx = 100 * (pos_di - neg_di).abs() / (pos_di + neg_di).replace(0, np.nan)
+                df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0)
 
             wins = 0
             losses = 0
@@ -259,20 +271,23 @@ class QuickAnalyticsEngine:
                 rsi_val = float(row.get("rsi", 50) or 50)
                 ema20 = float(row.get("ema20", entry) or entry)
                 ema50 = float(row.get("ema50", entry) or entry)
+                bar_atr = float(row.get("atr_hist", atr) or atr)
+                if bar_atr <= 0:
+                    continue
 
-                is_buy_signal = signal == "BUY" and rsi_val < 40 and ema20 > ema50
-                is_sell_signal = signal == "SELL" and rsi_val > 60 and ema20 < ema50
-                
-                # Sprint 3: Filter sideways markets (require ADX > 20 to trade)
-                adx_val = float(row.get("adx", 25) or 25)
+                is_buy_signal = signal == "BUY" and rsi_val < 42 and ema20 > ema50
+                is_sell_signal = signal == "SELL" and rsi_val > 58 and ema20 < ema50
+
+                # Real trend regime filter: require ADX >= 20
+                adx_val = float(row.get("adx", 0) or 0)
                 if adx_val < 20:
                     continue
 
                 if not is_buy_signal and not is_sell_signal:
                     continue
 
-                sl = entry - atr if signal == "BUY" else entry + atr
-                tp = entry + (atr * risk_reward) if signal == "BUY" else entry - (atr * risk_reward)
+                sl = entry - bar_atr if signal == "BUY" else entry + bar_atr
+                tp = entry + (bar_atr * risk_reward) if signal == "BUY" else entry - (bar_atr * risk_reward)
 
                 outcome = None
                 for j in range(i + 1, min(i + 6, len(window))):

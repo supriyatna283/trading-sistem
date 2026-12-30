@@ -116,11 +116,18 @@ interface FullAnalysisData {
     grade: string;
     bias: string;
     signal: string;
+    dir_votes?: number;
+    htf_bias?: string;
+    adx?: number | null;
+    funding_rate?: number | null;
+    execution_allowed?: boolean;
+    quality_gates?: Record<string, boolean>;
+    veto_reasons?: string[];
     macro_restricted: boolean;
     macro_message: string;
-    breakdown: { pd_zone: number; sweep: number; ob: number; killzone: number };
+    breakdown: Record<string, number>;
     smt?: { is_divergent: boolean; type: string; description: string };
-    volume_profile?: { poc_price: number; vah_price: number; val_price: number };
+    volume_profile?: { poc_price: number; vah_price: number; val_price: number; position?: string };
   };
 }
 
@@ -171,8 +178,8 @@ function Section({ title, icon, color, children }: { title: string; icon: string
 
 // ── Score breakdown bar ───────────────────────────────────────────────────
 function ScoreBreakdown({ breakdown, maxPer }: { breakdown: Record<string, number>; maxPer: Record<string, number> }) {
-  const labels: Record<string, string> = { pd_zone: "P/D Zone", sweep: "Sweep", ob: "OB", killzone: "Killzone", structure: "Structure", mm_flow: "MM Flow" };
-  const colors: Record<string, string> = { pd_zone: "#6366f1", sweep: "#ef4444", ob: "#f59e0b", killzone: "#10b981", structure: "#ec4899", mm_flow: "#6366f1" };
+  const labels: Record<string, string> = { pd_zone: "P/D Zone", sweep: "Sweep", ob: "OB", killzone: "Killzone", structure: "Structure", mm_flow: "MM Flow", smt: "SMT Div", vp: "Vol Profile" };
+  const colors: Record<string, string> = { pd_zone: "#6366f1", sweep: "#ef4444", ob: "#f59e0b", killzone: "#10b981", structure: "#ec4899", mm_flow: "#38bdf8", smt: "#a78bfa", vp: "#14b8a6" };
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       {Object.entries(breakdown).map(([k, v]) => {
@@ -508,13 +515,25 @@ export function ICTConfluenceDashboard({
             <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 10 }}>
               <Pill label={data.confluence.bias} color={BIAS_COLOR[data.confluence.bias] || "#64748b"} size="xs" />
               <Pill label={data.pd_zone.zone} color={ZONE_COLOR[data.pd_zone.zone] || "#64748b"} size="xs" />
+              {data.confluence.htf_bias && (
+                <Pill label={`HTF: ${data.confluence.htf_bias}`} color={data.confluence.htf_bias === "BULLISH" ? "#10b981" : data.confluence.htf_bias === "BEARISH" ? "#ef4444" : "#64748b"} size="xs" />
+              )}
+              {data.confluence.adx != null && (
+                <Pill label={`ADX ${data.confluence.adx.toFixed(1)}`} color={data.confluence.adx >= 25 ? "#10b981" : data.confluence.adx >= 18 ? "#f59e0b" : "#ef4444"} size="xs" />
+              )}
+              {data.confluence.dir_votes != null && (
+                <Pill label={`Vote ${data.confluence.dir_votes > 0 ? "+" : ""}${data.confluence.dir_votes.toFixed(1)}`} color={Math.abs(data.confluence.dir_votes) >= 6 ? "#10b981" : Math.abs(data.confluence.dir_votes) >= 2 ? "#3b82f6" : "#64748b"} size="xs" />
+              )}
+              {data.confluence.funding_rate != null && (
+                <Pill label={`FR ${(data.confluence.funding_rate * 100).toFixed(4)}%`} color={Math.abs(data.confluence.funding_rate) > 0.0008 ? "#ef4444" : "#94a3b8"} size="xs" />
+              )}
               {data.pd_zone.is_in_ote && <Pill label="✨ In OTE" color="#a78bfa" size="xs" />}
               {data.killzone.is_killzone_active && <Pill label="🔥 Killzone Active" color="#f59e0b" size="xs" />}
             </div>
             {/* Score breakdown bars */}
             <ScoreBreakdown
               breakdown={data.confluence.breakdown}
-              maxPer={{ pd_zone: 4, sweep: 5, ob: 5, killzone: 3, structure: 3, mm_flow: 4 }}
+              maxPer={{ pd_zone: 4, sweep: 5, ob: 5, killzone: 3, structure: 3, mm_flow: 4, smt: 2, vp: 2 }}
             />
           </div>
 
@@ -708,7 +727,60 @@ export function ICTConfluenceDashboard({
             </Section>
           </div>
 
-          {/* ── Auto Trade Plan (Feature #4) ── */}
+      {/* ── Institutional Quality Gates Panel ── */}
+      {data?.confluence.quality_gates && (
+        <div style={{
+          padding: "12px 16px",
+          borderRadius: 12,
+          marginBottom: 14,
+          background: data.confluence.execution_allowed ? "rgba(16,185,129,0.06)" : "rgba(245,158,11,0.06)",
+          border: `1px solid ${data.confluence.execution_allowed ? "rgba(16,185,129,0.28)" : "rgba(245,158,11,0.3)"}`,
+        }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+            <span style={{ fontSize: "0.7rem", fontWeight: 800, color: data.confluence.execution_allowed ? "#10b981" : "#fbbf24" }}>
+              {data.confluence.execution_allowed ? "🛡️ QUALITY GATES: PASSED (EXECUTION ALLOWED)" : "🛑 QUALITY GATES: NO-TRADE FILTER ACTIVE"}
+            </span>
+            <span style={{ fontSize: "0.58rem", color: "var(--text-muted)" }}>
+              {Object.values(data.confluence.quality_gates).filter(Boolean).length}/{Object.keys(data.confluence.quality_gates).length} gates lolos
+            </span>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: data.confluence.veto_reasons && data.confluence.veto_reasons.length > 0 ? 8 : 0 }}>
+            {[
+              { k: "data_live", label: "Live Data" },
+              { k: "macro_clear", label: "Macro Clear" },
+              { k: "clear_consensus", label: "Clear Consensus" },
+              { k: "htf_aligned", label: `HTF ${data.htf?.toUpperCase() || ""} Aligned` },
+              { k: "regime_ok", label: "ADX Regime" },
+              { k: "funding_safe", label: "Funding Safe" },
+              { k: "rr_valid", label: "R:R ≥ 1:1.5" },
+              { k: "level_structural", label: "Structural Zone" },
+            ].map((g) => {
+              const ok = Boolean(data.confluence.quality_gates?.[g.k]);
+              return (
+                <span key={g.k} style={{
+                  padding: "3px 8px", borderRadius: 6, fontSize: "0.58rem", fontWeight: 700,
+                  background: ok ? "rgba(16,185,129,0.12)" : "rgba(239,68,68,0.12)",
+                  color: ok ? "#34d399" : "#fca5a5",
+                  border: `1px solid ${ok ? "rgba(16,185,129,0.3)" : "rgba(239,68,68,0.3)"}`,
+                }}>
+                  {ok ? "✓" : "✗"} {g.label}
+                </span>
+              );
+            })}
+          </div>
+          {data.confluence.veto_reasons && data.confluence.veto_reasons.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              {data.confluence.veto_reasons.map((r, i) => (
+                <div key={i} style={{ fontSize: "0.62rem", color: "#fde68a", lineHeight: 1.4 }}>
+                  • {r}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Auto Trade Plan (Feature #4) ── */}
           {data.trade_plan ? (
             <div style={{ marginBottom: 14 }}>
               <BacktestWinRateWidget symbol={symbol} timeframe={timeframe} />
@@ -721,7 +793,9 @@ export function ICTConfluenceDashboard({
             </div>
           ) : (
             <div style={{ padding: "16px 20px", borderRadius: 14, background: "rgba(255,255,255,0.02)", border: "1px dashed rgba(255,255,255,0.1)", marginBottom: 14, textAlign: "center", fontSize: "0.72rem", color: "var(--text-muted)" }}>
-              ⚠️ Tidak ada FVG/Breaker yang tersedia untuk generate trade plan. Tunggu setup yang lebih jelas.
+              {data.confluence.veto_reasons && data.confluence.veto_reasons.length > 0
+                ? "🛡️ Trade plan ditahan otomatis oleh Quality Gate agar terhindar dari entry berisiko rendah/konflik. Tunggu konfluensi selaras."
+                : "⚠️ Tidak ada FVG/OB/Breaker valid untuk generate trade plan. Tunggu setup yang lebih jelas."}
             </div>
           )}
 
