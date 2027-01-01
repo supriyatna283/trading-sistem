@@ -123,8 +123,10 @@ _AI_CACHE_TTL_BY_TF: dict[str, int] = {
     "15m": 450,
     "30m": 600,
     "1h": 900,
+    "2h": 1200,
     "4h": 1800,
     "1d": 3600,
+    "1w": 7200,
 }
 
 
@@ -451,9 +453,12 @@ async def _build_market_context(symbol: str, timeframe: str) -> dict:
     # FIX #2 (KRITIS): Expand supported TFs to include 30m dan 5m.
     # Sebelumnya: hanya [1d, 4h, 1h, 15m] — user yang pakai 30m/5m di chart
     # selalu dapat analisis 1h (mismatch). Sekarang 30m dan 5m didukung.
-    HTF_TIMEFRAMES = ["1d", "4h", "1h", "30m", "15m", "5m"]
-    # entry_tf = TF yang dipilih user, selama ada di list. Fallback ke 1h jika tidak dikenal.
-    entry_tf = timeframe if timeframe in HTF_TIMEFRAMES else "1h"
+    # Support Weekly (1w), Daily (1d), 4h, 2h, 1h, 30m, 15m, 5m, 1m end-to-end
+    HTF_TIMEFRAMES = ["1w", "1d", "4h", "1h", "30m", "15m", "5m"]
+    req_tf = (timeframe or "1h").lower()
+    if req_tf in ("1m", "2h") and req_tf not in HTF_TIMEFRAMES:
+        HTF_TIMEFRAMES.append(req_tf)
+    entry_tf = req_tf if req_tf in HTF_TIMEFRAMES else "1h"
 
     # Parallel fetch: candles + macro + news
     base_coin = symbol.upper().replace("USDT", "").replace("BUSD", "")
@@ -890,10 +895,10 @@ async def _build_market_context(symbol: str, timeframe: str) -> dict:
             for l in entry_structure.structure_labels[-8:]
         ]
 
-    # HTF biases
+    # HTF biases (includes Weekly 1W & Daily 1D)
     htf_biases = {
         tf: (structure_by_tf[tf].bias if tf in structure_by_tf else "UNKNOWN")
-        for tf in ["1d", "4h", "1h", "15m"]
+        for tf in ["1w", "1d", "4h", "1h", "15m"]
     }
 
     # Premium/discount zone
@@ -1217,7 +1222,7 @@ def _build_prompt(ctx: dict, setup: dict, active_signal: Optional[dict] = None) 
 
 [2. MULTI-TIMEFRAME & CONFLUENCE ENGINE]
 - Engine Signal: {signal} | Grade: {grade} | Score: {conf['score']}/{conf['max_score']} ({conf['pct']}%) [{conf['recommendation']}]
-- HTF Bias: 1D={htf.get('1d')} | 4H={htf.get('4h')} | 1H={htf.get('1h')} | 15M={htf.get('15m')} | EntryTF({tf.upper()})={ctx.get('entry_bias')}
+- HTF Bias: 1W={htf.get('1w')} | 1D={htf.get('1d')} | 4H={htf.get('4h')} | 1H={htf.get('1h')} | 15M={htf.get('15m')} | EntryTF({tf.upper()})={ctx.get('entry_bias')}
 - MTF Aligned: {ctx.get('_mtf_raw', {}).get('aligned', False) if isinstance(ctx.get('_mtf_raw'), dict) else 'N/A'} | RS vs BTC: {macro.get('rs_vs_btc')}
 - Confluence Passed: {', '.join(passed_checks) if passed_checks else 'None'}
 - Confluence Missing: {', '.join(failed_checks) if failed_checks else 'None'}
@@ -1248,7 +1253,7 @@ def _build_prompt(ctx: dict, setup: dict, active_signal: Optional[dict] = None) 
 Tulis laporan analisis dalam **5 bagian padat & tajam** menggunakan format heading persis berikut:
 
 ### 1. 🔍 Struktur, Rezim & Volume Profile
-Evaluasi keselarasan HTF (1D/4H/1H/15M), posisi harga terhadap EMA20/50/200, kekuatan tren ADX, serta posisi harga terhadap Volume Profile (POC, VAH, VAL) dan VWAP (3-4 kalimat padat dengan angka spesifik).
+Evaluasi keselarasan HTF (1W/1D/4H/1H/15M), posisi harga terhadap EMA20/50/200, kekuatan tren ADX, serta posisi harga terhadap Volume Profile (POC, VAH, VAL) dan VWAP (3-4 kalimat padat dengan angka spesifik).
 
 ### 2. 🎯 Konfluensi Kuantitatif (Fibonacci OTE, SMC & Momentum)
 Bedah validitas sinyal **{signal}**: posisi harga terhadap Fibonacci / zona OTE (0.618-0.786), keberadaan Order Block / FVG / Liquidity Sweep terdekat, serta sinkronisasi momentum RSI, MACD, dan Order Flow/Whale.
@@ -1676,7 +1681,7 @@ async def set_deepseek_key(req: DeepSeekKeyRequest):
 async def analyze_chart(
     request: Request,
     symbol: str = Query("BTCUSDT", description="Trading pair, e.g. BTCUSDT"),
-    timeframe: str = Query("1h", description="Timeframe: 1m, 5m, 15m, 1h, 4h, 1d"),
+    timeframe: str = Query("1h", description="Timeframe: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w"),
     force: bool = Query(False, description="Force re-analysis, bypass cache"),
     api_key: Optional[str] = Query(None, description="Optional DeepSeek API key override"),
 ):

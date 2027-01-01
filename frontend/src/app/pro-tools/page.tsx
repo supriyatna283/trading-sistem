@@ -36,7 +36,7 @@ type Tab = "confluence" | "mtf" | "wyckoff" | "options-perps" | "alerts" | "mark
 const TABS: { id: Tab; label: string; desc: string; color: string; badge?: string }[] = [
   { id: "scanner", label: "Live Scanner", desc: "Scan pairs ready to trade", color: "#e879f9", badge: "PRO" },
   { id: "confluence", label: "ICT Confluence", desc: "All signals in one view", color: "#10b981", badge: "NEW" },
-  { id: "mtf", label: "Multi-TF", desc: "4H + 1H + 15M alignment", color: "#3b82f6", badge: "NEW" },
+  { id: "mtf", label: "Multi-TF", desc: "1W + 1D + 4H + 1H + 15M alignment", color: "#3b82f6", badge: "NEW" },
   { id: "wyckoff", label: "Wyckoff", desc: "Macro context & Phase", color: "#8b5cf6", badge: "BETA" },
   { id: "options-perps", label: "Options & Perps", desc: "Funding, OI & Options Edge", color: "#6366f1", badge: "BETA" },
   { id: "alerts", label: "Conditional Alerts", desc: "Technical WA Alerts", color: "#10b981", badge: "NEW" },
@@ -238,24 +238,31 @@ export default function ProToolsPage() {
 
           <div style={{ width: 1, height: 28, background: "rgba(255,255,255,0.08)", margin: "0 4px" }} />
 
-          {/* TF quick-pick */}
+          {/* TF quick-pick (includes Day 1D & Weekly 1W) */}
           <span style={{ fontSize: "0.7rem", fontWeight: 700, color: "var(--text-muted)", whiteSpace: "nowrap" }}>Timeframe:</span>
-          <div style={{ display: "flex", gap: 5 }}>
-            {TIMEFRAMES.map(t => (
-              <button key={t} onClick={() => setTimeframe(t)}
-                style={{
-                  padding: "5px 10px", borderRadius: 7, fontSize: "0.68rem", fontWeight: timeframe === t ? 900 : 500, cursor: "pointer", transition: "all .15s",
-                  background: timeframe === t ? "rgba(59,130,246,0.15)" : "rgba(255,255,255,0.04)",
-                  border: timeframe === t ? "1px solid rgba(59,130,246,0.4)" : "1px solid rgba(255,255,255,0.08)",
-                  color: timeframe === t ? "#3b82f6" : "var(--text-muted)",
-                }}>
-                {t}
-              </button>
-            ))}
+          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+            {TIMEFRAMES.map(t => {
+              const tfLabel = t === "1d" ? "1D (Day)" : t === "1w" ? "1W (Weekly)" : t.toUpperCase();
+              return (
+                <button
+                  key={t}
+                  onClick={() => setTimeframe(t)}
+                  title={t === "1d" ? "Daily Timeframe (1D)" : t === "1w" ? "Weekly Timeframe (1W)" : `Timeframe ${t.toUpperCase()}`}
+                  style={{
+                    padding: "5px 10px", borderRadius: 7, fontSize: "0.68rem", fontWeight: timeframe === t ? 900 : 600, cursor: "pointer", transition: "all .15s",
+                    background: timeframe === t ? "rgba(59,130,246,0.18)" : "rgba(255,255,255,0.04)",
+                    border: timeframe === t ? "1px solid rgba(59,130,246,0.45)" : "1px solid rgba(255,255,255,0.08)",
+                    color: timeframe === t ? "#60a5fa" : "var(--text-muted)",
+                  }}
+                >
+                  {tfLabel}
+                </button>
+              );
+            })}
           </div>
 
           <div style={{ marginLeft: "auto", fontSize: "0.62rem", color: "rgba(16,185,129,0.7)", padding: "4px 10px", borderRadius: 6, background: "rgba(16,185,129,0.06)", border: "1px solid rgba(16,185,129,0.15)" }}>
-            HTF: <strong style={{ color: "#10b981" }}>{htf}</strong>
+            HTF: <strong style={{ color: "#10b981" }}>{htf.toUpperCase()}</strong>
           </div>
         </div>
       </div>

@@ -91,12 +91,13 @@ export function ProScannerPanel({
   const [data, setData] = useState<ScanResult[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isScanning, setIsScanning] = useState(false);
+  const SUPPORTED_SCANNER_TFS = ["15m", "1h", "4h", "1d", "1w"] as const;
   const [entryTf, setEntryTf] = useState(
-    (["15m", "1h", "4h"] as const).includes(defaultTf as any) ? defaultTf : "1h"
+    (SUPPORTED_SCANNER_TFS as readonly string[]).includes(defaultTf) ? defaultTf : "1h"
   );
-  // Sync Scanner TF when Global Timeframe changes to a supported scanner TF
+  // Sync Scanner TF when Global Timeframe changes to a supported scanner TF (including 1D & 1W)
   useEffect(() => {
-    if ((["15m", "1h", "4h"] as const).includes(defaultTf as any)) {
+    if ((SUPPORTED_SCANNER_TFS as readonly string[]).includes(defaultTf)) {
       setEntryTf(defaultTf);
     }
   }, [defaultTf]);
@@ -237,20 +238,21 @@ export function ProScannerPanel({
         </div>
 
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          {/* TF Selector */}
+          {/* TF Selector (includes Day 1D & Weekly 1W) */}
           <div style={{ display: "flex", background: "rgba(0,0,0,0.2)", borderRadius: 8, padding: 3, border: "1px solid rgba(255,255,255,0.05)" }}>
-            {(["15m", "1h", "4h"] as const).map(tf => (
+            {(["15m", "1h", "4h", "1d", "1w"] as const).map(tf => (
               <button
                 key={tf}
                 onClick={() => setEntryTf(tf)}
+                title={tf === "1d" ? "Daily (1 Day)" : tf === "1w" ? "Weekly (1 Week)" : tf.toUpperCase()}
                 style={{
-                  padding: "6px 14px", borderRadius: 6, fontSize: "0.7rem", fontWeight: 800, cursor: "pointer", border: "none",
+                  padding: "6px 12px", borderRadius: 6, fontSize: "0.7rem", fontWeight: 800, cursor: "pointer", border: "none",
                   background: entryTf === tf ? "rgba(59,130,246,0.2)" : "transparent",
                   color: entryTf === tf ? "#60a5fa" : "#64748b",
                   transition: "all 0.2s"
                 }}
               >
-                {tf.toUpperCase()}
+                {tf === "1d" ? "1D" : tf === "1w" ? "1W" : tf.toUpperCase()}
               </button>
             ))}
           </div>

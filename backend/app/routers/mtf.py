@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api/v1/analysis/mtf", tags=["Multi-Timeframe"])
 mtf_engine = MTFConfirmationEngine()
 data_engine = MarketDataEngine()
 
-TIMEFRAMES = ["1d", "4h", "1h", "15m", "5m"]
+TIMEFRAMES = ["1w", "1d", "4h", "1h", "15m", "5m"]
 
 
 @router.get("/{symbol}")
@@ -18,7 +18,7 @@ async def get_mtf_analysis(
     symbol: str,
     limit: int = Query(200, ge=50, le=500),
 ):
-    """Full multi-timeframe analysis for a symbol across 1D/4H/1H/15m/5m."""
+    """Full multi-timeframe analysis for a symbol across 1W/1D/4H/1H/15m/5m."""
     tasks = [data_engine.get_candles(symbol.upper(), tf, limit) for tf in TIMEFRAMES]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 

@@ -42,9 +42,11 @@ const GRADE_COLOR: Record<string, string> = {
 };
 
 const TF_CONFIG = [
-  { tf: "4h", label: "4H",  role: "HTF Bias",    color: "#6366f1", roleDesc: "Market Structure Direction" },
-  { tf: "1h", label: "1H",  role: "MTF Setup",   color: "#3b82f6", roleDesc: "Setup Formation Zone" },
-  { tf: "15m",label: "15M", role: "LTF Entry",   color: "#10b981", roleDesc: "Precision Entry Trigger" },
+  { tf: "1w",  label: "1W",  role: "Weekly Macro", color: "#a855f7", roleDesc: "Macro Dealing Range & Trend" },
+  { tf: "1d",  label: "1D",  role: "Daily Bias",   color: "#f59e0b", roleDesc: "Primary Daily HTF Direction" },
+  { tf: "4h",  label: "4H",  role: "HTF Structure",color: "#6366f1", roleDesc: "Swing Structure & Liquidity" },
+  { tf: "1h",  label: "1H",  role: "MTF Setup",    color: "#3b82f6", roleDesc: "Setup Formation Zone" },
+  { tf: "15m", label: "15M", role: "LTF Entry",    color: "#10b981", roleDesc: "Precision Entry Trigger" },
 ];
 
 function TFCard({ data, price }: { data: TFData; price?: number }) {
@@ -249,8 +251,8 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
     const biases = tfData.filter(d => d.bias && d.bias !== "NEUTRAL").map(d => d.bias);
     const bullish = biases.filter(b => b?.includes("BUY") || b?.includes("BULL")).length;
     const bearish = biases.filter(b => b?.includes("SELL") || b?.includes("BEAR")).length;
-    if (bullish === 3) setAlignment("bullish");
-    else if (bearish === 3) setAlignment("bearish");
+    if (bullish === tfData.length) setAlignment("bullish");
+    else if (bearish === tfData.length) setAlignment("bearish");
     else if (bullish > bearish) setAlignment("bullish");
     else if (bearish > bullish) setAlignment("bearish");
     else setAlignment("neutral");
@@ -264,7 +266,7 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
         <div>
           <div style={{ fontWeight: 900, fontSize: "0.95rem" }}>📊 Multi-Timeframe Analysis — {symbol}</div>
-          <div style={{ fontSize: "0.6rem", color: "var(--text-muted)", marginTop: 2 }}>4H HTF Bias → 1H Setup → 15M Entry</div>
+          <div style={{ fontSize: "0.6rem", color: "var(--text-muted)", marginTop: 2 }}>1W Weekly Macro → 1D Daily Bias → 4H Structure → 1H Setup → 15M Entry</div>
         </div>
         <button onClick={fetchAll} style={{ padding: "6px 14px", borderRadius: 8, background: "rgba(59,130,246,0.12)", border: "1px solid rgba(59,130,246,0.3)", color: "#3b82f6", fontSize: "0.7rem", fontWeight: 800, cursor: "pointer" }}>
           🔄 Refresh
@@ -294,11 +296,11 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
                 : "🟡 MIXED / UNCONFIRMED ALIGNMENT"}
             </div>
             <div style={{ fontSize: "0.7rem", fontWeight: 800, color: "#fff", background: "rgba(255,255,255,0.1)", padding: "2px 8px", borderRadius: 4 }}>
-              Score: {trueMTF.agreement_score}/5
+              Score: {trueMTF.agreement_score}/{trueMTF.total_timeframes || 6}
             </div>
           </div>
           <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", marginTop: 6, display: "flex", gap: 12, flexWrap: "wrap" }}>
-            {["1d", "4h", "1h", "15m", "5m"].map(tf => {
+            {["1w", "1d", "4h", "1h", "15m", "5m"].map(tf => {
               const b = String(trueMTF.per_tf[tf]?.bias || "SIDEWAYS").toUpperCase();
               const isBull = b.includes("BULL") || b.includes("BUY");
               const isBear = b.includes("BEAR") || b.includes("SELL");
@@ -336,8 +338,8 @@ export function MultiTimeframeView({ symbol }: MTFProps) {
       {/* Cascade explanation */}
       <div style={{ marginTop: 16, padding: "12px 16px", borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)", fontSize: "0.65rem", color: "var(--text-muted)", lineHeight: 1.6 }}>
         <strong style={{ color: "#fff" }}>📖 ICT Top-Down Analysis Rule:</strong>{" "}
-        HTF (4H) menentukan arah bias. MTF (1H) membentuk setup & zone. LTF (15M) memberikan trigger entry presisi.
-        Entry hanya valid jika 4H bias, 1H setup, dan 15M trigger semuanya aligned.
+        1W (Weekly) &amp; 1D (Daily) menentukan arah bias makro. 4H &amp; 1H membentuk struktur &amp; zona setup. 15M memberikan trigger entry presisi.
+        Entry probabilitas tertinggi terjadi saat 1W/1D bias, 4H/1H setup, dan 15M trigger selaras.
       </div>
     </div>
   );

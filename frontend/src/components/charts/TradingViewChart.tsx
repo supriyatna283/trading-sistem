@@ -232,7 +232,7 @@ function fibLookbackForTF(tf: string): number {
 const HTF_MAP: Record<string, string> = {
   "1m": "5m",  "3m": "15m",  "5m": "15m",  "15m": "1h",
   "30m": "4h", "1h": "4h",   "2h": "4h",   "4h": "1d",
-  "6h": "1d",  "1d": "1w",   "3d": "1w",   "1w": "1M",
+  "6h": "1d",  "1d": "1w",   "3d": "1w",   "1w": "1w",
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1990,24 +1990,28 @@ export default function TradingViewChart({
 
           if (!compactToolbar) {
             const htfTf = HTF_MAP[timeframe] ?? "1d";
-            try {
-              setHtfFibLoading(true);
-              const htfResp = await fetch(`${API_URL}/api/v1/market/candles/${symbol}?timeframe=${htfTf}&limit=60`);
-              if (isCancelled) return;
-              if (htfResp.ok) {
-                const htfJson = await htfResp.json();
+            if (htfTf !== timeframe) {
+              try {
+                setHtfFibLoading(true);
+                const htfResp = await fetch(`${API_URL}/api/v1/market/candles/${symbol}?timeframe=${htfTf}&limit=60`);
                 if (isCancelled) return;
-                const htfRaw = htfJson.is_synthetic ? [] : (htfJson.candles ?? []);
-                const htfCandles = htfRaw.map((c: any) => ({
-                  time: (c.open_time ? new Date(c.open_time).getTime() / 1000 : (c.time ?? c.timestamp)) as Time,
-                  open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
-                }));
-                if (htfCandles.length >= 10) {
-                  htfFibDataRef.current = calculateFibonacciAuto(htfCandles, htfTf);
+                if (htfResp.ok) {
+                  const htfJson = await htfResp.json();
+                  if (isCancelled) return;
+                  const htfRaw = htfJson.is_synthetic ? [] : (htfJson.candles ?? []);
+                  const htfCandles = htfRaw.map((c: any) => ({
+                    time: (c.open_time ? new Date(c.open_time).getTime() / 1000 : (c.time ?? c.timestamp)) as Time,
+                    open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
+                  }));
+                  if (htfCandles.length >= 10) {
+                    htfFibDataRef.current = calculateFibonacciAuto(htfCandles, htfTf);
+                  }
                 }
-              }
-            } catch (_) {}
-            finally { setHtfFibLoading(false); }
+              } catch (_) {}
+              finally { setHtfFibLoading(false); }
+            } else {
+              htfFibDataRef.current = null;
+            }
 
             // Confluence Zone Engine (6-source institutional clustering)
             const atr = calculateATR(chartData, 14);

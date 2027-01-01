@@ -156,11 +156,15 @@ class MarketScanner:
         """Scan a single symbol with full V4 pipeline including market intelligence."""
         candles_by_tf = {}
 
-        # Fetch multiple timeframes in parallel based on entry_tf
+        # Fetch multiple timeframes in parallel based on entry_tf (full 15m/1h/4h/1d/1w support)
         if entry_tf == "15m":
             tfs = ["1d", "1h", "15m"]
         elif entry_tf == "4h":
             tfs = ["1w", "1d", "4h"]
+        elif entry_tf == "1d":
+            tfs = ["1w", "1d", "4h"]
+        elif entry_tf == "1w":
+            tfs = ["1w", "1d"]
         else:
             tfs = ["1d", "4h", "1h"]
             
@@ -207,7 +211,10 @@ class MarketScanner:
         latest_price = float(entry_df.iloc[-1]["close"]) if not entry_df.empty else 0
 
         # Fast local ICT engines (<3ms CPU, 0 network calls): Sweep + FVG/Breaker + PD Zone
-        htf_key = "4h" if "4h" in candles_by_tf else ("1d" if "1d" in candles_by_tf else entry_tf)
+        if entry_tf in ("1d", "1w") and "1w" in candles_by_tf:
+            htf_key = "1w"
+        else:
+            htf_key = "4h" if "4h" in candles_by_tf else ("1d" if "1d" in candles_by_tf else entry_tf)
         htf_df_for_pd = candles_by_tf.get(htf_key, entry_df)
         pd_res = self.pd_engine.analyze(htf_df_for_pd, latest_price, htf_label=htf_key.upper())
         sweep_res = self.sweep_engine.analyze(entry_df)
@@ -360,7 +367,7 @@ class MarketScanner:
         setup_dict = setup.model_dump() if setup else None
 
         price_change_24h = 0.0
-        bars_24h = {"5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, "1d": 1}.get(entry_tf, 24)
+        bars_24h = {"5m": 288, "15m": 96, "30m": 48, "1h": 24, "2h": 12, "4h": 6, "1d": 1, "1w": 1}.get(entry_tf, 24)
         if len(entry_df) > bars_24h:
             price_24h_ago = float(entry_df.iloc[-(bars_24h + 1)]["close"])
             if price_24h_ago > 0:
@@ -370,6 +377,7 @@ class MarketScanner:
         rsi_1h = calculate_rsi(candles_by_tf.get("1h", entry_df), 14)
         rsi_4h = calculate_rsi(candles_by_tf.get("4h", pd.DataFrame()), 14)
         rsi_1d = calculate_rsi(candles_by_tf.get("1d", pd.DataFrame()), 14)
+        rsi_1w = calculate_rsi(candles_by_tf.get("1w", pd.DataFrame()), 14)
 
         # Signal status based on RSI strength
         strong_rsi_signal = False
@@ -660,6 +668,7 @@ class MarketScanner:
             "rsi_1h": rsi_1h,
             "rsi_4h": rsi_4h,
             "rsi_1d": rsi_1d,
+            "rsi_1w": rsi_1w,
             "strong_rsi_signal": strong_rsi_signal,
             "last_scan_at": pd.Timestamp.utcnow().isoformat(),
             # --- Market Intelligence (V4) ---

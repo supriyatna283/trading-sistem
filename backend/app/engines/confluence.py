@@ -44,7 +44,7 @@ from app.utils.indicators import (
 from app.utils.killzones import get_killzone_status
 
 
-TIMEFRAMES = ["1d", "4h", "1h", "15m", "5m"]
+TIMEFRAMES = ["1w", "1d", "4h", "1h", "15m", "5m"]
 
 # Signal Generator weights (12 pts) + Context Filter weights (6 pts)
 SCORE_WEIGHTS = {
@@ -114,9 +114,10 @@ class ConfluenceEngine:
                 details=details, recommendation="NEUTRAL",
             )
 
-        # Determine dominant HTF bias (cached by last closed candle timestamp for fast backtest/scanner)
+        # Determine dominant HTF bias (adaptive: Daily/Weekly entries anchor to 1W + 1D instead of lower 4H)
+        htf_pair = ["1w", "1d"] if (entry_timeframe in ("1w", "1d") and "1w" in candles_by_tf) else ["1d", "4h"]
         htf_biases: Dict[str, str] = {}
-        for tf in ["1d", "4h"]:
+        for tf in htf_pair:
             df_tf = candles_by_tf.get(tf, pd.DataFrame())
             if not df_tf.empty:
                 cache_key = (symbol, tf, len(df_tf), df_tf.iloc[-1]["open_time"], float(df_tf.iloc[-1]["close"]))
@@ -129,11 +130,9 @@ class ConfluenceEngine:
                 htf_biases[tf] = cached_bias
 
         # ── FIX #1 (KRITIS): Dominant bias dengan strict HTF conflict check ──
-        # Rule: jika 1D dan 4H KEDUANYA directional tapi BERLAWANAN → paksa SIDEWAYS.
-        # Trader profesional tidak pernah entry saat bias HTF tertinggi konflik.
-        # Sebelumnya: fallback ke entry TF → menyebabkan false BUY/SELL saat conflict.
-        bias_1d = htf_biases.get("1d", "SIDEWAYS")
-        bias_4h = htf_biases.get("4h", "SIDEWAYS")
+        htf_primary_tf, htf_secondary_tf = htf_pair[0], htf_pair[1]
+        bias_1d = htf_biases.get(htf_primary_tf, "SIDEWAYS")
+        bias_4h = htf_biases.get(htf_secondary_tf, "SIDEWAYS")
 
         if bias_1d != "SIDEWAYS" and bias_4h != "SIDEWAYS":
             # Keduanya directional
@@ -281,7 +280,7 @@ class ConfluenceEngine:
         # Gate 1: HTF conflict
         htf_conflict = (bias_1d != "SIDEWAYS" and bias_4h != "SIDEWAYS" and bias_1d != bias_4h)
         if htf_conflict:
-            veto_reasons.append(f"HTF conflict: 1D={bias_1d} vs 4H={bias_4h}")
+            veto_reasons.append(f"HTF conflict: {htf_primary_tf.upper()}={bias_1d} vs {htf_secondary_tf.upper()}={bias_4h}")
 
         # Gate 2: Low-ADX dead chop (prevent whipsaw losses)
         adx_chop = adx_val is not None and adx_val < 18.0

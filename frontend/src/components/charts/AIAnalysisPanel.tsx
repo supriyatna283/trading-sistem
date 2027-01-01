@@ -1722,7 +1722,7 @@ export default function AIAnalysisPanel({ symbol, timeframe, isOpen, onClose, on
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.63rem" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, color: "#4ade80" }}>
                     <span>✓</span>
-                    <span>1. Telemetri Multi-Timeframe (1D/4H/1H/15M), EMA Stack &amp; Volume Profile</span>
+                    <span>1. Telemetri Multi-Timeframe (1W/1D/4H/1H/15M), EMA Stack &amp; Volume Profile</span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, color: "#4ade80" }}>
                     <span>✓</span>
@@ -1763,7 +1763,7 @@ export default function AIAnalysisPanel({ symbol, timeframe, isOpen, onClose, on
                   { icon: "📍", label: "Entry optimal?", q: "Di level harga berapa entry paling optimal berdasarkan Fibonacci dan SMC saat ini?" },
                   { icon: "🎯", label: "Target TP?",    q: "Berapa target Take Profit yang paling realistis dan level Fibonacci mana yang menjadi dasarnya?" },
                   { icon: "⚠️", label: "Kapan stop?",   q: "Kapan saya harus keluar (cut loss) dan apa kondisi yang membatalkan setup ini?" },
-                  { icon: "📊", label: "HTF Trend?",    q: "Bagaimana tren higher timeframe (1D/4H) dan apakah mendukung atau berlawanan dengan sinyal saat ini?" },
+                  { icon: "📊", label: "HTF Trend?",    q: "Bagaimana tren higher timeframe (1W/1D/4H) dan apakah mendukung atau berlawanan dengan sinyal saat ini?" },
                 ].map(({ icon, label, q }) => (
                   <button
                     key={label}

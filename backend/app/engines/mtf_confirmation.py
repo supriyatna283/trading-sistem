@@ -11,9 +11,10 @@ from app.engines.market_structure import MarketStructureAnalyzer
 from app.engines.smart_money import SmartMoneyConceptsEngine
 
 
-TIMEFRAMES_ORDERED = ["1d", "4h", "1h", "15m", "5m"]
+TIMEFRAMES_ORDERED = ["1w", "1d", "4h", "1h", "15m", "5m"]
 
 TIMEFRAME_LABELS = {
+    "1w": "Weekly",
     "1d": "Daily",
     "4h": "4 Hour",
     "1h": "1 Hour",
@@ -118,15 +119,16 @@ class MTFConfirmationEngine:
         - WEAK: only 2 of 5 TFs agree
         - NONE: all conflicting
         """
-        # biases order: [1d, 4h, 1h, 15m, 5m]
+        # biases order: [1w, 1d, 4h, 1h, 15m, 5m]
         tf_biases = dict(zip(TIMEFRAMES_ORDERED, biases))
 
+        w_bias = tf_biases.get("1w", "SIDEWAYS")
         d_bias = tf_biases.get("1d", "SIDEWAYS")
         h4_bias = tf_biases.get("4h", "SIDEWAYS")
         h1_bias = tf_biases.get("1h", "SIDEWAYS")
 
-        if d_bias == dominant_bias and h4_bias == dominant_bias:
-            # Strong: Daily and 4H agree
+        if (w_bias == dominant_bias and d_bias == dominant_bias) or (d_bias == dominant_bias and h4_bias == dominant_bias):
+            # Strong: Weekly+Daily or Daily+4H agree
             confirmed = True
             level = "STRONG"
         elif h4_bias == dominant_bias and h1_bias == dominant_bias:

@@ -80,7 +80,7 @@ function ChartsPageContent() {
   });
   const [noteKeyLevels, setNoteKeyLevels] = useState<{ label: string; price: number }[]>([]);
   const [isMTFGrid, setIsMTFGrid] = useState(false);
-  const [mtfLayout, setMtfLayout] = useState<"2x1" | "2x2" | "4x2">("2x2");
+  const [mtfLayout, setMtfLayout] = useState<"2x1" | "swing" | "2x2" | "4x2">("2x2");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showWatchlist, setShowWatchlist] = useState(true);
   const [watchlist, setWatchlist] = useState<string[]>([]);
@@ -173,10 +173,12 @@ function ChartsPageContent() {
 
   const visibleMtfTimeframes =
     mtfLayout === "2x1"
-      ? [{ tf: "4h", label: "4H" }, { tf: "15m", label: "15m" }]
-      : mtfLayout === "2x2"
-        ? [{ tf: "1d", label: "1D" }, { tf: "4h", label: "4H" }, { tf: "1h", label: "1H" }, { tf: "15m", label: "15m" }]
-        : MTF_TIMEFRAMES;
+      ? [{ tf: "1d", label: "1D" }, { tf: "4h", label: "4H" }]
+      : mtfLayout === "swing"
+        ? [{ tf: "1w", label: "1W" }, { tf: "1d", label: "1D" }, { tf: "4h", label: "4H" }, { tf: "1h", label: "1H" }]
+        : mtfLayout === "2x2"
+          ? [{ tf: "1d", label: "1D" }, { tf: "4h", label: "4H" }, { tf: "1h", label: "1H" }, { tf: "15m", label: "15m" }]
+          : MTF_TIMEFRAMES;
 
   const fetchMTFData = useCallback(async (sym: string, tfs: { tf: string; label: string }[]) => {
     if (mtfAbortRef.current) mtfAbortRef.current.abort();
@@ -289,15 +291,26 @@ function ChartsPageContent() {
               <span id="symbol-pill-caret">▾</span>
             </button>
 
-            {/* TF selector (single clean bar — internal chart TF bar hidden) */}
+            {/* TF selector (single clean bar — includes Day 1D & Weekly 1W) */}
             <div style={{ display: "flex", gap: 3 }}>
-              {["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"].map(tf => (
+              {[
+                { tf: "1m", label: "1M", title: "1 Minute" },
+                { tf: "5m", label: "5M", title: "5 Minutes" },
+                { tf: "15m", label: "15M", title: "15 Minutes" },
+                { tf: "30m", label: "30M", title: "30 Minutes" },
+                { tf: "1h", label: "1H", title: "1 Hour" },
+                { tf: "2h", label: "2H", title: "2 Hours" },
+                { tf: "4h", label: "4H", title: "4 Hours" },
+                { tf: "1d", label: "1D", title: "Daily (1 Day)" },
+                { tf: "1w", label: "1W", title: "Weekly (1 Week)" },
+              ].map(({ tf, label, title }) => (
                 <button
                   key={tf}
                   onClick={() => setActiveTimeframe(tf)}
+                  title={title}
                   className={`tf-btn${activeTimeframe === tf ? " tf-btn-active" : ""}`}
                 >
-                  {tf.toUpperCase()}
+                  {label}
                 </button>
               ))}
             </div>
@@ -312,14 +325,19 @@ function ChartsPageContent() {
             </button>
             {isMTFGrid && (
               <div style={{ display: "flex", gap: 2 }}>
-                {(["2x1", "2x2", "4x2"] as const).map(lay => (
+                {([
+                  { id: "2x1", label: "1D/4H", title: "Daily + 4H Split" },
+                  { id: "swing", label: "1W/1D", title: "Swing 2x2 (1W, 1D, 4H, 1H)" },
+                  { id: "2x2", label: "2x2", title: "Intraday 2x2 (1D, 4H, 1H, 15m)" },
+                  { id: "4x2", label: "4x2", title: "All 8 Timeframes (1W to 1m)" },
+                ] as const).map(lay => (
                   <button
-                    key={lay}
-                    onClick={() => setMtfLayout(lay)}
-                    className={`tf-btn${mtfLayout === lay ? " tf-btn-active" : ""}`}
-                    title={`MTF Grid ${lay}`}
+                    key={lay.id}
+                    onClick={() => setMtfLayout(lay.id)}
+                    className={`tf-btn${mtfLayout === lay.id ? " tf-btn-active" : ""}`}
+                    title={lay.title}
                   >
-                    {lay}
+                    {lay.label}
                   </button>
                 ))}
               </div>
@@ -561,8 +579,8 @@ function ChartsPageContent() {
                 <div
                   id="mtf-grid"
                   style={{
-                    gridTemplateColumns: mtfLayout === "2x1" ? "repeat(2, minmax(0, 1fr))" : mtfLayout === "2x2" ? "repeat(2, minmax(0, 1fr))" : undefined,
-                    gridTemplateRows: mtfLayout === "2x1" ? "1fr" : mtfLayout === "2x2" ? "repeat(2, minmax(220px, 1fr))" : undefined,
+                    gridTemplateColumns: mtfLayout === "2x1" ? "repeat(2, minmax(0, 1fr))" : (mtfLayout === "2x2" || mtfLayout === "swing") ? "repeat(2, minmax(0, 1fr))" : undefined,
+                    gridTemplateRows: mtfLayout === "2x1" ? "1fr" : (mtfLayout === "2x2" || mtfLayout === "swing") ? "repeat(2, minmax(220px, 1fr))" : undefined,
                   }}
                 >
                   {visibleMtfTimeframes.map(({ tf, label }) => {

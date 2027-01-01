@@ -1649,9 +1649,9 @@ async def get_options_perps(req: OptionsPerpsRequest):
 
 @router.post("/mtf-alignment")
 async def get_mtf_alignment(req: MTFAlignmentRequest):
-    """True Multi-Timeframe Alignment Check (1d, 4h, 1h, 15m, 5m) fetched in parallel."""
+    """True Multi-Timeframe Alignment Check (1w, 1d, 4h, 1h, 15m, 5m) fetched in parallel."""
     try:
-        tfs = ["1d", "4h", "1h", "15m", "5m"]
+        tfs = ["1w", "1d", "4h", "1h", "15m", "5m"]
         raw_dfs = await asyncio.gather(
             *[_data_engine.get_candles(req.symbol, tf, limit=100) for tf in tfs]
         )
@@ -1667,6 +1667,7 @@ async def get_mtf_alignment(req: MTFAlignmentRequest):
             "confirmed": result["confirmed"],
             "confirmation_level": result["confirmation_level"],
             "agreement_score": result["agreement_score"],
+            "total_timeframes": result.get("total_timeframes", len(tfs)),
             "per_tf": result["per_tf"],
         }
     except Exception as e:

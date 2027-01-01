@@ -30,6 +30,7 @@ TIMEFRAME_CACHE_TTL: Dict[str, int] = {
     "15m": 60,
     "30m": 90,
     "1h": 120,
+    "2h": 180,
     "4h": 240,
     "1d": 300,
     "1w": 600,
@@ -49,6 +50,7 @@ TIMEFRAME_MAP = {
     "15m": "15m",
     "30m": "30m",
     "1h": "1h",
+    "2h": "2h",
     "4h": "4h",
     "1d": "1d",
     "1w": "1w",
@@ -60,6 +62,7 @@ TIMEFRAME_MINUTES = {
     "15m": 15,
     "30m": 30,
     "1h": 60,
+    "2h": 120,
     "4h": 240,
     "1d": 1440,
     "1w": 10080,
@@ -210,7 +213,7 @@ class MarketDataEngine:
         # 00:00 UTC so daily/weekly candles line up with every other data source.
         okx_interval_map = {
             "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m",
-            "1h": "1H", "4h": "4H", "1d": "1Dutc", "1w": "1Wutc",
+            "1h": "1H", "2h": "2H", "4h": "4H", "1d": "1Dutc", "1w": "1Wutc",
         }
         
         # Map XAUUSDT to PAXGUSDT for real gold data
@@ -384,7 +387,7 @@ class MarketDataEngine:
         sym = symbol.upper()
         interval_ms_map = {
             "1m": 60000, "5m": 300000, "15m": 900000, "30m": 1800000,
-            "1h": 3600000, "4h": 14400000, "1d": 86400000, "1w": 604800000,
+            "1h": 3600000, "2h": 7200000, "4h": 14400000, "1d": 86400000, "1w": 604800000,
         }
         interval_ms = interval_ms_map.get(interval, 3600000)
         requested_bars = max(240, int((end_ts - start_ts) / interval_ms))
@@ -575,7 +578,7 @@ class MarketDataEngine:
         
         freq_map = {
             "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
-            "1h": "1h", "4h": "4h", "1d": "1D", "1w": "7D",
+            "1h": "1h", "2h": "2h", "4h": "4h", "1d": "1D", "1w": "7D",
         }
         freq = freq_map.get(timeframe, "1h")
         

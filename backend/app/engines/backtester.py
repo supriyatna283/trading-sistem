@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 FEE_RATE = 0.001  # 0.1% roundtrip (0.05% per side typical for crypto)
 
 # HTF timeframes to fetch alongside the entry timeframe
-HTF_TIMEFRAMES = ["1d", "4h"]
+HTF_TIMEFRAMES = ["1w", "1d", "4h"]
 HTF_CANDLE_LIMIT = 300
 
 # V5 aligned threshold (MAX_SCORE is 18 in ConfluenceEngine V5; 11/18 = 61%)
@@ -43,7 +43,11 @@ _BACKTEST_CACHE: Dict[str, dict] = {}
 _BACKTEST_CACHE_TTL = 900  # 15 minutes
 
 # HTF candle interval durations (for look-ahead-free point-in-time filtering)
-HTF_INTERVALS = {"1d": pd.Timedelta(days=1), "4h": pd.Timedelta(hours=4)}
+HTF_INTERVALS = {
+    "1w": pd.Timedelta(days=7),
+    "1d": pd.Timedelta(days=1),
+    "4h": pd.Timedelta(hours=4),
+}
 
 
 def _signal_grade(score: float, max_score: float = MAX_SCORE) -> str:
@@ -99,8 +103,10 @@ class BacktestEngine:
             self._fetch_htf_candles(sym, start_ts, end_ts),
         )
 
-        if df.empty or len(df) < 200:
-            raise ValueError("Insufficient historical data for backtesting. Need at least 200 candles.")
+        # Adaptive minimum bars so Weekly (1w) and Daily (1d) backtests work even on newer coins
+        min_required = 35 if timeframe == "1w" else (70 if timeframe == "1d" else 120)
+        if df.empty or len(df) < min_required:
+            raise ValueError(f"Insufficient historical data for {timeframe} backtesting (got {len(df) if not df.empty else 0}, need ≥{min_required} candles).")
 
         logger.info(f"Starting V4 backtest for {sym} on {timeframe} with {len(df)} candles.")
 
@@ -134,7 +140,12 @@ class BacktestEngine:
 
         active_trade = None
         pending_setup = None
-        window_size = 200
+        if timeframe == "1w":
+            window_size = min(30, max(20, len(df) // 3))
+        elif timeframe == "1d":
+            window_size = min(60, max(35, len(df) // 3))
+        else:
+            window_size = min(200, max(60, len(df) // 2))
 
         for i in range(window_size, len(df)):
             current_bar = df.iloc[i]
